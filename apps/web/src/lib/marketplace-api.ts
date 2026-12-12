@@ -116,6 +116,9 @@ export const marketplaceApi = {
     q?: string;
     category?: string;
     retailer?: string;
+    brand?: string;
+    minPriceInr?: number;
+    maxPriceInr?: number;
     sort?: "price_asc" | "price_desc" | "availability";
     include_test?: boolean;
   }) => {
@@ -123,6 +126,9 @@ export const marketplaceApi = {
     if (params?.q) qs.set("q", params.q);
     if (params?.category && params.category !== "all") qs.set("category", params.category);
     if (params?.retailer && params.retailer !== "all") qs.set("retailer", params.retailer);
+    if (params?.brand) qs.set("brand", params.brand);
+    if (params?.minPriceInr !== undefined) qs.set("min_price_inr", String(params.minPriceInr));
+    if (params?.maxPriceInr !== undefined) qs.set("max_price_inr", String(params.maxPriceInr));
     if (params?.sort) qs.set("sort", params.sort);
     if (params?.include_test) qs.set("include_test", "true");
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
@@ -130,6 +136,8 @@ export const marketplaceApi = {
       disclosure: string;
       admin_preview_hidden?: boolean;
       total: number;
+      available_brands: string[];
+      price_filter_available: boolean;
       products: PitStopProductCard[];
     }>(`/public/pit-stop/products${suffix}`);
   },

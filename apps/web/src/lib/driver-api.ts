@@ -132,6 +132,10 @@ export interface DriverRegistrationItem {
   entry_status: string;
 }
 
+export interface DriverRacingEvent extends RacingEventCard {
+  registration_block_reason: string | null;
+}
+
 export interface RaceHistoryItem {
   result_id: string;
   event_id: string;
@@ -319,8 +323,8 @@ export interface DriverDashboardPayload {
   discord_notify_enabled?: boolean;
   team_requests: TeamMembershipReq[];
   registrations: DriverRegistrationItem[];
-  upcoming_events: RacingEventCard[];
-  selected_event?: RacingEventCard | null;
+  upcoming_events: DriverRacingEvent[];
+  selected_event?: DriverRacingEvent | null;
   race_history: RaceHistoryItem[];
   notifications: DriverNotificationItem[];
   unread_notifications_count: number;

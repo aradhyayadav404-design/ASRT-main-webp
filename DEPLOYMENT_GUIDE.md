@@ -1,4 +1,51 @@
-# ASRT Platform — Oracle Always Free Deployment Guide
+# ASRT Platform Deployment Guide
+
+## Hosted test deployment
+
+Use a dedicated Supabase database and Render service for the Netlify branch deploy in `SainiNitin-Dev/ASRT-Test-Depl`. The initial test branch is `progress/netlify-render-staging`.
+
+### 1. Prepare Supabase
+
+Create a fresh test project. In **Integrations → Data API**, turn off **Enable Data API** so the application tables are accessed through FastAPI. From **Connect → Session pooler**, copy the PostgreSQL connection details for port `5432`. Use the username and host Supabase provides. URL-encode the database password if it contains reserved characters. [Supabase connection modes](https://supabase.com/docs/guides/database/connecting-to-postgres) · [Data API settings](https://supabase.com/docs/guides/api/securing-your-api)
+
+### 2. Enable the Netlify test branch
+
+In your Netlify project, open **Project configuration → Developer settings → Continuous deployment → Branches and deploy contexts**. Enable branch deploys for `progress/netlify-render-staging` and copy its stable HTTPS URL. The repository builds Next.js from `apps/web`. Use the stable branch URL for all sign-in tests. [Netlify branch deploys](https://docs.netlify.com/deploy/deploy-types/branch-deploys/)
+
+### 3. Create the Render API
+
+Create a **Web Service** from the same repository and branch. Choose **Docker**, set **Root Directory** to `apps/api`, **Dockerfile Path** to `./Dockerfile`, and **Health Check Path** to `/api/v1/health`. The container runs Alembic before it starts FastAPI. Use the service's environment settings for the following values. [Render web services](https://render.com/docs/web-services)
+
+| Variable | Value |
+| --- | --- |
+| `ASRT_ENV` | `production` |
+| `PORT` | `8000` |
+| `WEB_CONCURRENCY` | `1` |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` |
+| `DATABASE_URL` | `postgresql+asyncpg://<USER>:<PASSWORD>@<POOLER_HOST>:5432/postgres?ssl=require` |
+| `DATABASE_URL_SYNC` | `postgresql+psycopg://<USER>:<PASSWORD>@<POOLER_HOST>:5432/postgres?sslmode=require` |
+| `JWT_SECRET_KEY` | A new random test secret of at least 32 characters |
+| `BOOTSTRAP_OWNER_EMAIL`, `BOOTSTRAP_OWNER_PASSWORD` | An email and unique password of at least 12 characters for the test admin |
+| `FRONTEND_URL`, `BACKEND_URL`, `CORS_ORIGINS`, `STEAM_OPENID_REALM` | The same stable Netlify branch origin, without a trailing slash |
+| `STEAM_OPENID_RETURN_URL` | That Netlify origin followed by `/api/v1/auth/steam/callback` |
+| `DISCORD_REDIRECT_URI` | That Netlify origin followed by `/api/v1/auth/discord/callback` |
+
+Use the Render environment panel for all credentials. Add owner-provisioned Discord OAuth and bot settings on Render when ready, and register the exact HTTPS callback in the Discord app. A Steam Web API key is needed for library imports. [Discord configuration](docs/DISCORD_INTEGRATION_SETUP.md)
+
+### 4. Link Netlify to Render and test
+
+Set `API_INTERNAL_URL` in Netlify for the test branch to `https://<render-service>.onrender.com/api/v1`. Use the default **All scopes** so both builds and functions can read the URL. Redeploy the branch. The browser uses `/api/v1` on the same Netlify origin for session cookies and provider callbacks. [Netlify environment variables](https://docs.netlify.com/build/environment-variables/overview/)
+
+1. Open `/api/v1/health` at the Render URL, then at the Netlify branch URL. Both should return HTTP 200 with `database_connected: true` and a PostgreSQL dialect.
+2. Open the Netlify homepage and sign in at `/admin` with the test admin account. Reload the page to confirm the session persists.
+3. Use a test member to check Steam's callback, Discord linking, and official guild verification after the provider settings are in place. Test on the stable Netlify branch URL.
+4. For each update, check the same branch's health and run the workflow changed by that update with test data.
+
+Render's free service sleeps when idle and can lose locally uploaded files on restart. Warm the direct Render health URL before starting an OAuth test. Free Render also blocks standard SMTP ports. The staging setup uses REST refresh for chat when a WebSocket is unavailable. [Render free-service limits](https://render.com/docs/free)
+
+---
+
+## Oracle deployment
 
 **Target Architecture:** Self-hosted Docker Compose stack on Oracle Cloud Always Free (Ampere A1, ARM64), with Caddy automatic free Let's Encrypt HTTPS, PostgreSQL 16, Redis 7, FastAPI, Next.js standalone, and automated backups.  
 **Mandatory Recurring Cost:** **\$0.00 / month**

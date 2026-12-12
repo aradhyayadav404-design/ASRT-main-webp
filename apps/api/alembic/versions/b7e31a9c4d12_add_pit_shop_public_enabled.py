@@ -26,7 +26,7 @@ def upgrade() -> None:
                 "pit_shop_public_enabled",
                 sa.Boolean(),
                 nullable=False,
-                server_default=sa.text("1"),
+                server_default=sa.true(),
             )
         )
 

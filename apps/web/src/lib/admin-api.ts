@@ -1,4 +1,5 @@
 import { PUBLIC_API_BASE } from "@/lib/api";
+import type { RacingEventEligibility, SitePage } from "@/types/platform";
 
 async function adminRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${PUBLIC_API_BASE}${path}`, {
@@ -35,6 +36,7 @@ export interface AdminRacingEventInput {
   max_entries: number | null;
   briefing_markdown: string;
   status: AdminRacingEventStatus;
+  eligibility: RacingEventEligibility;
   registration_opens_at: string | null;
   registration_closes_at: string | null;
   starts_at: string | null;
@@ -48,6 +50,16 @@ export interface AdminRacingEvent extends AdminRacingEventInput {
   effective_status: AdminRacingEventStatus;
   entries_count: number;
   results_count: number;
+}
+
+export interface AdminRacingEventEntry {
+  id: string;
+  racing_name: string;
+  status: string;
+  car_number: string | null;
+  car_model: string | null;
+  team_name: string | null;
+  created_at: string;
 }
 
 export interface AdminRetailerItem {
@@ -430,6 +442,7 @@ export const adminApi = {
 
   // Homepage CMS Quick Controls
   getHomePageCms: () => adminRequest<Record<string, unknown>>("/public/home"),
+  getHomepageEditorData: () => adminRequest<SitePage>("/cms/admin/pages/home/preview"),
   updateBrandSettings: (payload: Record<string, unknown>) =>
     adminRequest<Record<string, unknown>>("/cms/admin/brand", {
       method: "PATCH",
@@ -479,6 +492,18 @@ export const adminApi = {
 
   // Racing & Newsroom
   listRacingEvents: () => adminRequest<AdminRacingEvent[]>("/admin/racing/events"),
+  listRacingEventEntries: (id: string, signal: AbortSignal) =>
+    adminRequest<AdminRacingEventEntry[]>(`/admin/racing/events/${encodeURIComponent(id)}/entries`, { signal }),
+  confirmRacingEventEntry: (eventId: string, entryId: string) =>
+    adminRequest<{ id: string; status: "confirmed" }>(
+      `/admin/racing/events/${encodeURIComponent(eventId)}/entries/${encodeURIComponent(entryId)}/confirm`,
+      { method: "POST" },
+    ),
+  remindRacingEventDrivers: (eventId: string) =>
+    adminRequest<{ notified_count: number }>(
+      `/admin/racing/events/${encodeURIComponent(eventId)}/reminders`,
+      { method: "POST" },
+    ),
   createRacingEvent: (payload: AdminRacingEventInput) =>
     adminRequest<Pick<AdminRacingEvent, "id" | "slug" | "status" | "effective_status">>("/admin/racing/events", {
       method: "POST",

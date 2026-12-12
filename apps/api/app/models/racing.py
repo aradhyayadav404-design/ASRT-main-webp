@@ -1,10 +1,14 @@
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, and_, or_
+from sqlalchemy import JSON, Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, Text, and_, or_
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+
+
+RacingEventEligibility = Literal["driver", "verified_member", "sim_shepherd"]
+SEATED_ENTRY_STATUSES = ("registered", "confirmed")
 
 
 def racing_time_utc(value: datetime | None) -> datetime | None:
@@ -26,6 +30,15 @@ class RacingEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     car_class: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     # draft | scheduled | upcoming | registration_open | live | completed | cancelled
     status: Mapped[str] = mapped_column(String(32), default="draft", nullable=False, index=True)
+    eligibility: Mapped[RacingEventEligibility] = mapped_column(
+        String(32),
+        CheckConstraint(
+            "eligibility IN ('driver', 'verified_member', 'sim_shepherd')",
+            name="ck_racing_events_eligibility",
+        ),
+        server_default="driver",
+        nullable=False,
+    )
 
     starts_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     ends_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

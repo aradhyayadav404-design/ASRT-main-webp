@@ -243,6 +243,42 @@ async def test_pit_stop_canonical_matching_affiliate_redirects_analytics_and_adm
         assert r5_bundle["offers"][0]["is_affiliate_approved"] is True
         assert r5_bundle["offers"][1]["is_affiliate_approved"] is True
         assert r5_bundle["offers"][2]["is_affiliate_approved"] is False  # Prospect -> non-affiliate!
+        assert pub_list["available_brands"] == ["MOZA"]
+        assert pub_list["price_filter_available"] is True
+
+        products_url = "/api/v1/public/pit-stop/products"
+        filters = {
+            "brand": " moZa ",
+            "category": "other",
+            "q": "R5",
+            "min_price_inr": 54500,
+            "max_price_inr": 54500,
+            "sort": "availability",
+        }
+        filtered = await client.get(products_url, params=filters)
+        assert filtered.status_code == 200, filtered.text
+        results = filtered.json()
+        assert results["available_brands"] == ["MOZA"]
+        assert results["total"] == 1
+        [matching_bundle] = results["products"]
+        assert matching_bundle["id"] == r5_bundle["id"]
+        assert matching_bundle["min_price_inr"] == matching_bundle["max_price_inr"] == 54500
+        assert matching_bundle["offer_count"] == 1
+        assert matching_bundle["best_availability"] == "low_stock"
+        assert [o["retailer_id"] for o in matching_bundle["offers"]] == [r3["id"]]
+
+        excluded_filters = (
+            {"retailer": r5_bundle["offers"][1]["retailer_slug"]},
+            {"brand": "Unlisted brand"},
+        )
+        for extra_filter in excluded_filters:
+            empty = await client.get(products_url, params={**filters, **extra_filter})
+            assert empty.status_code == 200
+            assert empty.json()["total"] == 0
+            assert empty.json()["available_brands"] == ["MOZA"]
+
+        invalid_range = await client.get(products_url, params={"min_price_inr": 800, "max_price_inr": 700})
+        assert invalid_range.status_code == 422
 
         # 6. Admin resolves ambiguous matching review -> creates separate canonical product
         revs = (

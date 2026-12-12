@@ -36,12 +36,13 @@ import {
   parseRaceEventId,
   resolveApiMediaUrl,
   type DriverDashboardPayload,
+  type DriverRacingEvent,
 } from "@/lib/driver-api";
 import { DriverSocialPanel } from "@/components/drivers/DriverSocialPanel";
 import { usePlatformSession } from "@/components/layout/OwnerPreviewContext";
 import { AsrtBrandMark } from "@/components/ui/AsrtBrandMark";
 import { InstagramLogo, YouTubeLogo } from "@/components/ui/BrandLogos";
-import type { RacingEventCard } from "@/types/platform";
+import { RACING_EVENT_ELIGIBILITY_LABELS } from "@/types/platform";
 
 type PortalTab =
   | "overview"
@@ -367,8 +368,8 @@ export function DriverPortalClient() {
     router.push("/drivers");
   }
 
-  async function updateEventEntry(event: RacingEventCard, withdraw: boolean) {
-    if (!dash || entrySaving) return;
+  async function updateEventEntry(event: DriverRacingEvent, withdraw: boolean) {
+    if (!dash || entrySaving || (!withdraw && event.registration_block_reason)) return;
     setEntrySaving(true);
     try {
       if (withdraw) {
@@ -1479,6 +1480,10 @@ export function DriverPortalClient() {
                       {races.map((evt) => {
                         const registration = raceEntries.get(evt.id);
                         const isWaitlisted = registration?.entry_status === "waitlist";
+                        const blockReason = !registration && evt.status === "registration_open"
+                          ? evt.registration_block_reason
+                          : null;
+                        const blockReasonId = blockReason ? `registration-block-${evt.id}` : undefined;
                         return (
                           <article
                             key={evt.id}
@@ -1496,6 +1501,12 @@ export function DriverPortalClient() {
                               <p className="text-xs text-asrt-muted">
                                 {evt.track_name} {evt.car_class ? `· ${evt.car_class}` : ""}
                               </p>
+                              <p className="mt-1 text-xs text-asrt-muted">
+                                Registration · {RACING_EVENT_ELIGIBILITY_LABELS[evt.eligibility ?? "driver"]}
+                              </p>
+                              {blockReason && (
+                                <p id={blockReasonId} className="mt-2 text-sm text-amber-300">{blockReason}</p>
+                              )}
                               {registration && (
                                 <p className={`mt-2 text-sm font-semibold ${isWaitlisted ? "text-amber-300" : "text-emerald-300"}`}>
                                   {isWaitlisted ? "On the waitlist" : registration.entry_status === "confirmed" ? "Confirmed" : "Registered"}
@@ -1514,7 +1525,8 @@ export function DriverPortalClient() {
                             ) : evt.status === "registration_open" ? (
                               <button
                                 type="button"
-                                disabled={entrySaving || loadError}
+                                disabled={entrySaving || loadError || Boolean(blockReason)}
+                                aria-describedby={blockReasonId}
                                 onClick={() => void updateEventEntry(evt, false)}
                                 className="asrt-panel-chamfer bg-asrt-accent px-5 py-2.5 font-mono text-xs font-semibold uppercase text-white disabled:opacity-50"
                               >

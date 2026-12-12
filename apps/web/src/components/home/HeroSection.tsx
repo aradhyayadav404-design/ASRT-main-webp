@@ -15,8 +15,12 @@ import { MOTORSPORT_EASE } from "@/lib/motion";
 import type { BrandSettings, PageSection } from "@/types/platform";
 
 interface HeroSectionProps {
-  section: PageSection;
-  brand: BrandSettings;
+  section: Pick<PageSection, "content_json">;
+  brand?: Pick<BrandSettings, "discord_invite_url">;
+  preview?: {
+    viewport: "desktop" | "tablet" | "mobile";
+    banner: Omit<PublishedBannerConfig, "image_url"> & { image_url?: string };
+  };
 }
 
 interface PublishedBannerConfig {
@@ -38,7 +42,8 @@ const DEFAULT_HERO_PHOTO = "/images/asrt-hero-gt3.jpg";
  * - Displays genuine live Discord community counts (Total Server Members vs Online Now) directly
  *   from the official Discord API — ZERO invented numbers or fake zero counters.
  */
-export function HeroSection({ section, brand }: HeroSectionProps) {
+export function HeroSection({ section, brand, preview }: HeroSectionProps) {
+  const isPreview = Boolean(preview);
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
   const [discordStats, setDiscordStats] = useState<DiscordCommunityStats | null>(null);
   const heroRef = useRef<HTMLElement | null>(null);
@@ -50,14 +55,16 @@ export function HeroSection({ section, brand }: HeroSectionProps) {
   const bgParallaxY = useTransform(scrollYProgress, [0, 1], ["0%", "8%"]);
 
   useEffect(() => {
+    if (isPreview) return;
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
     setPrefersReducedMotion(mq.matches);
     const handler = (e: MediaQueryListEvent) => setPrefersReducedMotion(e.matches);
     mq.addEventListener("change", handler);
     return () => mq.removeEventListener("change", handler);
-  }, []);
+  }, [isPreview]);
 
   useEffect(() => {
+    if (isPreview) return;
     let active = true;
     fetchDiscordCommunityStats().then((stats) => {
       if (active) setDiscordStats(stats);
@@ -65,7 +72,7 @@ export function HeroSection({ section, brand }: HeroSectionProps) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [isPreview]);
 
   const c = section.content_json as {
     headline?: string;
@@ -81,28 +88,30 @@ export function HeroSection({ section, brand }: HeroSectionProps) {
 
   const publishedBanner =
     c.banner_published && c.banner_published.image_url ? c.banner_published : null;
+  const banner = preview?.banner ?? publishedBanner;
 
   const hasCustomVideo =
-    !publishedBanner && c.hero_media_type === "video" && Boolean(c.hero_video_url);
+    !isPreview && !publishedBanner && c.hero_media_type === "video" && Boolean(c.hero_video_url);
 
-  const desktopImage = publishedBanner
-    ? resolveMediaUrl(publishedBanner.image_url)
+  const desktopImage = banner?.image_url
+    ? resolveMediaUrl(banner.image_url)
     : c.hero_media_type === "image" && c.hero_image_url
       ? resolveMediaUrl(c.hero_image_url)
-      : DEFAULT_HERO_PHOTO;
+      : (isPreview && c.hero_media_type === "video" && resolveMediaUrl(c.hero_video_poster_url)) ||
+        DEFAULT_HERO_PHOTO;
 
-  const mobileImage = publishedBanner?.mobile_image_url
-    ? resolveMediaUrl(publishedBanner.mobile_image_url)
+  const mobileImage = banner?.mobile_image_url
+    ? resolveMediaUrl(banner.mobile_image_url)
     : c.hero_mobile_image_url
       ? resolveMediaUrl(c.hero_mobile_image_url)
       : desktopImage;
 
-  const focalX = publishedBanner?.focal_x ?? 68;
-  const focalY = publishedBanner?.focal_y ?? 52;
-  const zoom = publishedBanner?.zoom ?? 1;
+  const focalX = banner?.focal_x ?? 68;
+  const focalY = banner?.focal_y ?? 52;
+  const zoom = banner?.zoom ?? 1;
   const overlayOpacity =
-    publishedBanner && typeof publishedBanner.overlay_opacity === "number"
-      ? Math.max(0.2, Math.min(0.85, publishedBanner.overlay_opacity))
+    banner && typeof banner.overlay_opacity === "number"
+      ? Math.max(0.2, Math.min(0.85, banner.overlay_opacity))
       : 0.34;
 
   const rawHeadline = (c.headline || "").trim();
@@ -117,24 +126,33 @@ export function HeroSection({ section, brand }: HeroSectionProps) {
       : "Engineered for the grid. Built for the racers.";
 
   const exploreLabel = c.primary_cta?.label?.trim();
-  const discordInviteUrl = brand.discord_invite_url?.trim() || "";
+  const discordInviteUrl = brand?.discord_invite_url?.trim() || "";
   const hasDiscordInvite =
     /^https:\/\/(discord\.gg|discord\.com\/invite|discordapp\.com\/invite)\//i.test(
       discordInviteUrl
     );
+  const HeroHeadline = isPreview ? motion.h2 : motion.h1;
+  const ExploreAction = isPreview ? "span" : "a";
+  const raceCtaClass = "group inline-flex items-center gap-3 bg-asrt-accent text-xs font-semibold uppercase tracking-[0.16em] text-white";
+  const raceCtaContent = (
+    <>
+      <span>Find a race</span>
+      <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
+    </>
+  );
 
   return (
     <section
       ref={heroRef}
-      id="hero"
+      id={isPreview ? undefined : "hero"}
       aria-label="ASRT Hero"
-      className="relative isolate flex min-h-[92vh] flex-col justify-between overflow-hidden bg-[#07080A] pt-[72px]"
+      className={`relative isolate flex flex-col justify-between overflow-hidden bg-[#07080A] ${isPreview ? "h-full" : "min-h-[92vh] pt-[72px]"}`}
     >
       {/* Full-Bleed Motorsport Photography / Video Background with Controlled Depth Parallax */}
       <motion.div
         aria-hidden="true"
-        style={prefersReducedMotion ? undefined : { y: bgParallaxY }}
-        className="pointer-events-none absolute -inset-y-8 inset-x-0 overflow-hidden"
+        style={isPreview || prefersReducedMotion ? undefined : { y: bgParallaxY }}
+        className={`pointer-events-none absolute inset-x-0 overflow-hidden ${isPreview ? "inset-y-0" : "-inset-y-8"}`}
       >
         {hasCustomVideo && !prefersReducedMotion ? (
           <video
@@ -150,13 +168,13 @@ export function HeroSection({ section, brand }: HeroSectionProps) {
           </video>
         ) : (
           <picture className="block h-full w-full">
-            {mobileImage !== desktopImage && (
+            {!isPreview && mobileImage !== desktopImage && (
               <source media="(max-width: 767px)" srcSet={mobileImage} />
             )}
             <img
-              src={desktopImage}
+              src={preview?.viewport === "mobile" ? mobileImage : desktopImage}
               alt={
-                publishedBanner?.alt_text ||
+                banner?.alt_text ||
                 "ASRT GT3 race car and racing driver on a twilight circuit"
               }
               style={{
@@ -178,10 +196,10 @@ export function HeroSection({ section, brand }: HeroSectionProps) {
       </motion.div>
 
       {/* Left-Aligned Editorial Lockup */}
-      <div className="relative z-10 mx-auto flex w-full max-w-7xl flex-1 items-center px-5 py-16 sm:px-8 lg:py-24">
+      <div className={`relative z-10 mx-auto flex w-full max-w-7xl flex-1 items-center ${isPreview ? "px-[6cqw]" : "px-5 py-16 sm:px-8 lg:py-24"}`}>
         <div className="max-w-xl">
           <motion.p
-            initial={{ opacity: 0, y: 10 }}
+            initial={!isPreview && { opacity: 0, y: 10 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.45, ease: MOTORSPORT_EASE }}
             className="asrt-eyebrow"
@@ -189,50 +207,53 @@ export function HeroSection({ section, brand }: HeroSectionProps) {
             ASRT Sim Racing Community
           </motion.p>
 
-          <motion.h1
-            initial={{ opacity: 0, y: 16 }}
+          <HeroHeadline
+            initial={!isPreview && { opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.58, delay: 0.06, ease: MOTORSPORT_EASE }}
-            className="asrt-display-hero mt-5 text-5xl sm:text-7xl lg:text-[5.5rem]"
+            className={`asrt-display-hero ${isPreview ? "mt-2 break-words text-[clamp(1.25rem,7cqw,5.5rem)]" : "mt-5 text-5xl sm:text-7xl lg:text-[5.5rem]"}`}
           >
             {displayHeadline}
-          </motion.h1>
+          </HeroHeadline>
 
           <motion.p
-            initial={{ opacity: 0, y: 14 }}
+            initial={!isPreview && { opacity: 0, y: 14 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.55, delay: 0.14, ease: MOTORSPORT_EASE }}
-            className="mt-5 max-w-md text-base font-normal leading-relaxed text-white/82 sm:text-xl"
+            className={`max-w-md font-normal leading-relaxed text-white/82 ${isPreview ? "mt-2 text-[clamp(0.75rem,2.6cqw,1.25rem)]" : "mt-5 text-base sm:text-xl"}`}
           >
             {displaySubheadline}
           </motion.p>
 
           <motion.div
-            initial={{ opacity: 0, y: 14 }}
+            initial={!isPreview && { opacity: 0, y: 14 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.55, delay: 0.2, ease: MOTORSPORT_EASE }}
-            className="mt-9 flex flex-wrap items-center gap-4"
+            className={`flex flex-wrap items-center ${isPreview ? "mt-3 gap-2" : "mt-9 gap-4"}`}
           >
-            <Link
-              href="/racing"
-              className="group inline-flex items-center gap-3 bg-asrt-accent px-7 py-4 text-xs font-semibold uppercase tracking-[0.16em] text-white transition-all hover:bg-asrt-accentHover active:scale-[0.985]"
-            >
-              <span>Find a race</span>
-              <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
-            </Link>
+            {isPreview ? (
+              <span className={`${raceCtaClass} px-3 py-2`}>{raceCtaContent}</span>
+            ) : (
+              <Link
+                href="/racing"
+                className={`${raceCtaClass} px-7 py-4 transition-all hover:bg-asrt-accentHover active:scale-[0.985]`}
+              >
+                {raceCtaContent}
+              </Link>
+            )}
 
-            <a
-              href="#explore-asrt"
-              className="inline-flex items-center border border-white/25 bg-black/40 px-6 py-4 text-xs font-semibold uppercase tracking-[0.14em] text-white transition-colors hover:border-asrt-gold hover:bg-black/65"
+            <ExploreAction
+              href={isPreview ? undefined : "#explore-asrt"}
+              className={`inline-flex items-center border border-white/25 bg-black/40 text-xs font-semibold uppercase tracking-[0.14em] text-white ${isPreview ? "px-3 py-2" : "px-6 py-4 transition-colors hover:border-asrt-gold hover:bg-black/65"}`}
             >
               {exploreLabel && exploreLabel.toLowerCase() !== "find a race" ? exploreLabel : "Explore ASRT"}
-            </a>
+            </ExploreAction>
           </motion.div>
         </div>
       </div>
 
       {/* Live Discord Community Bar — Genuine Official Discord API Counts Only */}
-      <motion.div
+      {!isPreview && <motion.div
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.6, delay: 0.28, ease: MOTORSPORT_EASE }}
@@ -306,7 +327,7 @@ export function HeroSection({ section, brand }: HeroSectionProps) {
             )}
           </div>
         </div>
-      </motion.div>
+      </motion.div>}
     </section>
   );
 }

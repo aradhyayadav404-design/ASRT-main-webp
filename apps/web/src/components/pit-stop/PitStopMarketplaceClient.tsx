@@ -36,9 +36,15 @@ const CATEGORIES = [
   { key: "other", label: "Other Sim Gear" },
 ];
 
+const PRICE_FILTER_LIMIT = 2_147_483_647;
+const PRICE_FILTER_CLASS =
+  "w-full min-w-0 border border-white/15 bg-black/60 px-3 py-2.5 text-sm text-white";
+
 export function PitStopMarketplaceClient() {
   const [products, setProducts] = useState<PitStopProductCard[]>([]);
   const [retailers, setRetailers] = useState<PublicRetailerItem[]>([]);
+  const [availableBrands, setAvailableBrands] = useState<string[]>([]);
+  const [canFilterByPrice, setCanFilterByPrice] = useState(false);
   const [disclosure, setDisclosure] = useState("");
   const [loading, setLoading] = useState(true);
   const [isHiddenFromPublic, setIsHiddenFromPublic] = useState(false);
@@ -47,7 +53,20 @@ export function PitStopMarketplaceClient() {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
   const [retailer, setRetailer] = useState("all");
+  const [brand, setBrand] = useState("");
+  const [minimum, setMinimum] = useState("");
+  const [maximum, setMaximum] = useState("");
   const [sort, setSort] = useState<"price_asc" | "price_desc" | "availability">("price_asc");
+  const minPriceInr = minimum ? Number(minimum) : undefined;
+  const maxPriceInr = maximum ? Number(maximum) : undefined;
+  const invalidPrice = [minPriceInr, maxPriceInr].some(
+    (price) => price !== undefined && (!Number.isInteger(price) || price < 1 || price > PRICE_FILTER_LIMIT),
+  );
+  const priceError = invalidPrice
+    ? "Enter a valid price in whole rupees."
+    : minPriceInr !== undefined && maxPriceInr !== undefined && minPriceInr > maxPriceInr
+      ? "Minimum price must be less than or equal to maximum price."
+      : "";
 
   useEffect(() => {
     let active = true;
@@ -70,7 +89,7 @@ export function PitStopMarketplaceClient() {
   }, []);
 
   useEffect(() => {
-    if (isHiddenFromPublic) return;
+    if (isHiddenFromPublic || priceError) return;
     let active = true;
     setLoading(true);
     marketplaceApi
@@ -78,11 +97,16 @@ export function PitStopMarketplaceClient() {
         q: query.trim() || undefined,
         category,
         retailer,
+        brand,
+        minPriceInr,
+        maxPriceInr,
         sort,
       })
       .then((res) => {
         if (!active) return;
         setProducts(res.products);
+        setAvailableBrands(res.available_brands ?? []);
+        setCanFilterByPrice(res.price_filter_available ?? false);
         setDisclosure(res.disclosure);
         if (res.admin_preview_hidden) setAdminPreviewMode(true);
       })
@@ -100,9 +124,10 @@ export function PitStopMarketplaceClient() {
     return () => {
       active = false;
     };
-  }, [query, category, retailer, sort, isHiddenFromPublic]);
+  }, [query, category, retailer, brand, minPriceInr, maxPriceInr, sort, isHiddenFromPublic, priceError]);
 
-  const hasActiveFilters = category !== "all" || retailer !== "all" || Boolean(query.trim());
+  const hasActiveFilters =
+    category !== "all" || retailer !== "all" || Boolean(query.trim() || brand || minimum || maximum);
 
   if (isHiddenFromPublic) {
     return (
@@ -192,7 +217,6 @@ export function PitStopMarketplaceClient() {
         </div>
       </section>
 
-      {/* Composable Category × Retailer Filters */}
       <section className="border-b border-white/[0.08] bg-asrt-surface/60 py-6">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <div className="grid gap-3 md:grid-cols-12">
@@ -234,6 +258,59 @@ export function PitStopMarketplaceClient() {
             </select>
           </div>
 
+          {(availableBrands.length > 0 || brand || canFilterByPrice || minimum || maximum) && (
+            <div className="mt-3 grid gap-3 sm:grid-cols-3">
+              {(availableBrands.length > 0 || brand) && (
+                <label className="min-w-0 space-y-1 text-xs text-asrt-muted">
+                  <span className="block">Brand</span>
+                  <select
+                    value={brand}
+                    onChange={(e) => setBrand(e.target.value)}
+                    className={PRICE_FILTER_CLASS}
+                  >
+                    <option value="">All brands</option>
+                    {brand && !availableBrands.includes(brand) && (
+                      <option value={brand}>{brand}</option>
+                    )}
+                    {availableBrands.map((name) => (
+                      <option key={name} value={name}>{name}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {(canFilterByPrice || minimum || maximum) && (
+                <>
+                  <label className="min-w-0 space-y-1 text-xs text-asrt-muted">
+                    <span className="block">Minimum price (INR)</span>
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      min={1}
+                      max={PRICE_FILTER_LIMIT}
+                      value={minimum}
+                      onChange={(e) => setMinimum(e.target.value)}
+                      aria-invalid={Boolean(priceError)}
+                      className={PRICE_FILTER_CLASS}
+                    />
+                  </label>
+                  <label className="min-w-0 space-y-1 text-xs text-asrt-muted">
+                    <span className="block">Maximum price (INR)</span>
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      min={1}
+                      max={PRICE_FILTER_LIMIT}
+                      value={maximum}
+                      onChange={(e) => setMaximum(e.target.value)}
+                      aria-invalid={Boolean(priceError)}
+                      className={PRICE_FILTER_CLASS}
+                    />
+                  </label>
+                </>
+              )}
+            </div>
+          )}
+
           <div className="mt-4 flex flex-wrap items-center gap-1.5">
             {CATEGORIES.map((c) => (
               <button
@@ -256,6 +333,9 @@ export function PitStopMarketplaceClient() {
                   setCategory("all");
                   setRetailer("all");
                   setQuery("");
+                  setBrand("");
+                  setMinimum("");
+                  setMaximum("");
                 }}
                 className="ml-auto inline-flex items-center gap-1 border border-white/15 px-3 py-1.5 font-mono text-[10px] uppercase text-amber-300 hover:border-amber-300"
               >
@@ -270,7 +350,9 @@ export function PitStopMarketplaceClient() {
       {/* Canonical Product Comparison Grid */}
       <section className="py-12 lg:py-16">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-          {loading ? (
+          {priceError ? (
+            <p role="alert" className="text-sm text-amber-300">{priceError}</p>
+          ) : loading ? (
             <p className="font-mono text-xs uppercase tracking-widest text-asrt-muted">
               Loading verified ASRT.co Pit Shop offers...
             </p>

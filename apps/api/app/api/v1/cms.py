@@ -105,7 +105,7 @@ async def get_public_page(slug: str, db: AsyncSession = Depends(get_db)):
     page = result.scalar_one_or_none()
     if page is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page not found.")
-    return SitePageOut.model_validate(page)
+    return SitePageOut.from_public_page(page)
 
 
 @router.get("/admin/pages/{slug}/preview", response_model=SitePageOut)

@@ -361,6 +361,7 @@ async def test_pit_shop_global_hidden_published_visibility_and_discord_invite_va
             assert owner_prev.status_code == 200
             assert owner_prev.json()["admin_preview_hidden"] is True
             assert any(p["brand"] == "VisBrand" for p in owner_prev.json()["products"])
+            assert "VisBrand" in owner_prev.json()["available_brands"]
 
             # 5. Owner sets Pit Shop back to PUBLISHED -> public access & data immediately restored!
             assert (
@@ -386,16 +387,18 @@ async def test_pit_shop_global_hidden_published_visibility_and_discord_invite_va
                 )
                 await db.commit()
             shop_url = "/api/v1/public/pit-stop"
-            guest_products = (await client.get(f"{shop_url}/products?include_test=true")).json()["products"]
-            assert all(item["id"] != prod["id"] for item in guest_products)
+            guest_catalog = (await client.get(f"{shop_url}/products?include_test=true")).json()
+            assert all(item["id"] != prod["id"] for item in guest_catalog["products"])
+            assert "VisBrand" not in guest_catalog["available_brands"]
             assert (await client.get(f"{shop_url}/products/{prod['slug']}?include_test=true")).status_code == 404
             assert (await client.get(f"{shop_url}/go/{offer_id}", follow_redirects=False)).status_code == 404
             guest_retailers = (await client.get(f"{shop_url}/retailers?include_test=true")).json()
             assert all(item["id"] != ret["id"] for item in guest_retailers)
-            owner_products = (
+            owner_catalog = (
                 await client.get(f"{shop_url}/products?include_test=true", headers=hdr_owner)
-            ).json()["products"]
-            assert any(item["id"] == prod["id"] for item in owner_products)
+            ).json()
+            assert any(item["id"] == prod["id"] for item in owner_catalog["products"])
+            assert "VisBrand" in owner_catalog["available_brands"]
             owner_redirect = await client.get(f"{shop_url}/go/{offer_id}", headers=hdr_owner, follow_redirects=False)
             assert owner_redirect.status_code == 302
         finally:

@@ -6,7 +6,7 @@ import { ArrowLeft, ArrowRight, Calendar, Flag, Trophy } from "lucide-react";
 
 import { PUBLIC_API_BASE } from "@/lib/api";
 import { getDriverPortalEventUrl } from "@/lib/driver-api";
-import type { RacingEventCard } from "@/types/platform";
+import { RACING_EVENT_ELIGIBILITY_LABELS, type RacingEventCard } from "@/types/platform";
 
 export function RacingHubClient() {
   const [events, setEvents] = useState<RacingEventCard[]>([]);
@@ -135,6 +135,9 @@ export function RacingHubClient() {
                     <p className="mt-1 text-xs text-asrt-muted">
                       {evt.track_name || "Track TBA"} · {evt.car_class || "Open Class"}
                     </p>
+                    <p className="mt-2 text-xs text-asrt-muted">
+                      Registration · {RACING_EVENT_ELIGIBILITY_LABELS[evt.eligibility ?? "driver"]}
+                    </p>
                     {evt.starts_at && (
                       <p className="mt-3 inline-flex items-center gap-1.5 font-mono text-[11px] text-asrt-text">
                         <Calendar className="h-3.5 w-3.5 text-asrt-accent" />
@@ -177,6 +180,7 @@ interface EventDetailPayload {
   track_name: string;
   car_class: string;
   status: string;
+  eligibility: RacingEventCard["eligibility"];
   starts_at: string | null;
   ends_at?: string | null;
   registration_opens_at?: string | null;
@@ -299,18 +303,20 @@ export function RacingEventDetailClient({ slug }: { slug: string }) {
             )}
           </div>
 
-          {scheduleTimes.length > 0 && (
-            <dl className="mt-6 grid gap-4 border-t border-white/[0.08] pt-5 sm:grid-cols-3">
-              {scheduleTimes.map(({ label, time }) => time && (
-                <div key={label}>
-                  <dt className="text-xs text-asrt-muted">{label}</dt>
-                  <dd className="mt-1 text-sm text-white">
-                    <time dateTime={time}>{new Date(time).toLocaleString(undefined, { timeZoneName: "short" })}</time>
-                  </dd>
-                </div>
-              ))}
-            </dl>
-          )}
+          <dl className="mt-6 grid gap-4 border-t border-white/[0.08] pt-5 sm:grid-cols-3">
+            <div>
+              <dt className="text-xs text-asrt-muted">Registration eligibility</dt>
+              <dd className="mt-1 text-sm text-white">{RACING_EVENT_ELIGIBILITY_LABELS[evt.eligibility ?? "driver"]}</dd>
+            </div>
+            {scheduleTimes.map(({ label, time }) => time && (
+              <div key={label}>
+                <dt className="text-xs text-asrt-muted">{label}</dt>
+                <dd className="mt-1 text-sm text-white">
+                  <time dateTime={time}>{new Date(time).toLocaleString(undefined, { timeZoneName: "short" })}</time>
+                </dd>
+              </div>
+            ))}
+          </dl>
 
           {evt.briefing_markdown && (
             <div className="mt-6 border-t border-white/[0.08] pt-6 text-sm leading-relaxed text-asrt-text whitespace-pre-line">

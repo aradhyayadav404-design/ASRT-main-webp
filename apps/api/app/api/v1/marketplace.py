@@ -118,6 +118,9 @@ async def list_canonical_products(
     q: str | None = Query(default=None, max_length=120),
     category: str | None = Query(default=None, max_length=48),
     retailer: str | None = Query(default=None, max_length=120),
+    brand: str | None = Query(default=None, max_length=100),
+    min_price_inr: int | None = Query(default=None, ge=1, le=2_147_483_647),
+    max_price_inr: int | None = Query(default=None, ge=1, le=2_147_483_647),
     sort: str = Query(default="price_asc", pattern=r"^(price_asc|price_desc|availability)$"),
     include_test: bool = Depends(_include_test_data),
     limit: int = Query(default=24, ge=1, le=100),
@@ -125,6 +128,12 @@ async def list_canonical_products(
     admin_preview: bool = Depends(require_pit_shop_access),
     db: AsyncSession = Depends(get_db),
 ):
+    if min_price_inr is not None and max_price_inr is not None and min_price_inr > max_price_inr:
+        raise HTTPException(
+            status_code=422,
+            detail="Minimum price must be less than or equal to maximum price.",
+        )
+
     query = (
         select(CanonicalProduct)
         .options(selectinload(CanonicalProduct.offers).selectinload(RetailerOffer.retailer))
@@ -140,8 +149,12 @@ async def list_canonical_products(
     rows = (await db.execute(query)).scalars().unique().all()
 
     cards: list[dict[str, Any]] = []
+    available_brands: dict[str, str] = {}
+    price_filter_available = False
+    filter_by_price = min_price_inr is not None or max_price_inr is not None
     q_norm = (q or "").strip().lower()
     retailer_norm = (retailer or "").strip().lower()
+    brand_norm = (brand or "").strip().casefold()
 
     for cp in rows:
         offers = _active_published_offers(cp)
@@ -149,12 +162,33 @@ async def list_canonical_products(
             offers = [o for o in offers if not o.is_test_data and not o.retailer.is_test_data]
         if not offers:
             continue
-        if retailer_norm and not any(o.retailer.slug.lower() == retailer_norm for o in offers):
+
+        product_brand = cp.brand.strip()
+        if product_brand:
+            available_brands.setdefault(product_brand.casefold(), product_brand)
+        if not price_filter_available:
+            price_filter_available = any(o.price_inr > 0 and o.currency.upper() == "INR" for o in offers)
+
+        if brand_norm and product_brand.casefold() != brand_norm:
             continue
         if q_norm:
             haystack = f"{cp.brand} {cp.name} {cp.model} {cp.variant} {cp.category}".lower()
             if q_norm not in haystack:
                 continue
+
+        if filter_by_price:
+            offers = [
+                o for o in offers
+                if o.currency.upper() == "INR"
+                and o.price_inr > 0
+                and (min_price_inr is None or o.price_inr >= min_price_inr)
+                and (max_price_inr is None or o.price_inr <= max_price_inr)
+                and (not retailer_norm or o.retailer.slug.lower() == retailer_norm)
+            ]
+            if not offers:
+                continue
+        elif retailer_norm and not any(o.retailer.slug.lower() == retailer_norm for o in offers):
+            continue
 
         offers_sorted = sorted(offers, key=lambda o: o.price_inr)
         min_price = offers_sorted[0].price_inr
@@ -205,6 +239,8 @@ async def list_canonical_products(
         "disclosure": AFFILIATE_DISCLOSURE,
         "admin_preview_hidden": admin_preview,
         "total": total,
+        "available_brands": sorted(available_brands.values(), key=str.casefold),
+        "price_filter_available": price_filter_available,
         "products": page_items,
     }
 

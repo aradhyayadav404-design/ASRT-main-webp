@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
-from app.models.racing import RacingEvent, racing_time_utc
+from app.models.racing import RacingEvent, RacingEventEligibility, racing_time_utc
 
 from app.schemas.cms import BrandSettingsOut, NavigationItemOut, SitePageOut
 
@@ -87,6 +87,7 @@ class RacingEventCardOut(BaseModel):
     track_name: str
     car_class: str
     status: str
+    eligibility: RacingEventEligibility = "driver"
     is_featured: bool = False
     starts_at: Optional[datetime] = None
     ends_at: Optional[datetime] = None

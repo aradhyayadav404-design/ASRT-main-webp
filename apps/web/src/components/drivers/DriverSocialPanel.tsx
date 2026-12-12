@@ -54,6 +54,7 @@ export function DriverSocialPanel({
   const [reportingMsgId, setReportingMsgId] = useState<string | null>(null);
   const [reportReason, setReportReason] = useState("");
   const accessLost = useRef(false);
+  const latestMessageRequest = useRef(0);
 
   const lockPanel = useCallback(() => {
     if (!accessLost.current) {
@@ -92,8 +93,11 @@ export function DriverSocialPanel({
   }, [initialConversationId, trySocialRequest]);
 
   const loadMessages = useCallback(async (convId: string) => {
+    const requestId = ++latestMessageRequest.current;
     const data = await trySocialRequest(() => socialApi.listMessages(convId, true));
-    setMessages(data?.messages ?? []);
+    if (data && requestId === latestMessageRequest.current) {
+      setMessages(data.messages);
+    }
   }, [trySocialRequest]);
 
   useEffect(() => {
@@ -109,7 +113,10 @@ export function DriverSocialPanel({
   useEffect(() => {
     if (mode === "chat" && wsConnected) return;
     const refreshAccess = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState !== "visible") return;
+      if (mode === "chat" && selectedConvId) {
+        void loadMessages(selectedConvId).then(loadConversations);
+      } else {
         void (mode === "friends" ? loadFriends() : loadConversations());
       }
     };
@@ -119,7 +126,7 @@ export function DriverSocialPanel({
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", refreshAccess);
     };
-  }, [loadConversations, loadFriends, mode, wsConnected]);
+  }, [loadConversations, loadFriends, loadMessages, mode, selectedConvId, wsConnected]);
 
   useEffect(() => {
     if (mode === "chat" && selectedConvId) {
@@ -178,7 +185,7 @@ export function DriverSocialPanel({
         "Could not send message.",
       );
       if (!created) return;
-      setMessages((prev) => [...prev, created]);
+      setMessages((prev) => prev.some((message) => message.id === created.id) ? prev : [...prev, created]);
       setDraft("");
       await loadConversations();
     } finally {
@@ -456,6 +463,7 @@ export function DriverSocialPanel({
 
   // PRIVATE CHAT MODE
   const activeConv = conversations.find((c) => c.conversation_id === selectedConvId) || null;
+  const activeMessages = messages.filter((message) => message.conversation_id === selectedConvId);
 
   return (
     <div className="space-y-4">
@@ -547,8 +555,8 @@ export function DriverSocialPanel({
               </div>
 
               <div className="my-4 flex-1 space-y-3 overflow-y-auto max-h-[340px] pr-1">
-                {messages.length > 0 ? (
-                  messages.map((m) => (
+                {activeMessages.length > 0 ? (
+                  activeMessages.map((m) => (
                     <div
                       key={m.id}
                       className={`flex flex-col ${m.is_mine ? "items-end" : "items-start"}`}

@@ -6,7 +6,7 @@ from app.core.database import AsyncSessionLocal
 from app.core.security import create_access_token
 from app.main import app
 from app.models.drivers import DriverProfile
-from app.models.racing import RacingEvent
+from app.models.racing import EventEntry, RacingEvent
 from app.models.users import User
 
 
@@ -130,3 +130,83 @@ async def test_owner_can_schedule_race_and_registration_follows_its_window():
         assert entry["event_status"] == "upcoming"
         upcoming_event = next(item for item in dashboard_data["upcoming_events"] if item["id"] == event["id"])
         assert upcoming_event["status"] == "upcoming"
+
+
+async def test_racing_event_roster_is_private_and_scoped_to_the_selected_event():
+    entry_statuses = ("registered", "confirmed", "waitlist", "withdrawn")
+    first_entry_time = datetime(2030, 2, 1, 13, tzinfo=timezone.utc)
+    async with AsyncSessionLocal() as db:
+        users = {
+            role: User(display_name=f"Roster {role}", role=role, is_active=True)
+            for role in ("owner", "admin", "steward", "driver")
+        }
+        event = RacingEvent(slug="roster-test-race", title="Roster Race", simulator="acc")
+        other_event = RacingEvent(slug="roster-test-other-race", title="Other Roster Race", simulator="acc")
+        empty_event = RacingEvent(slug="roster-test-empty-race", title="Empty Roster Race", simulator="acc")
+        db.add_all([*users.values(), event, other_event, empty_event])
+        await db.flush()
+
+        profiles = [
+            DriverProfile(
+                slug=f"roster-test-{entry_status}",
+                racing_name=f"Roster {entry_status}",
+                real_name="Private driver name",
+            )
+            for entry_status in entry_statuses
+        ]
+        profiles[0].user_id = users["driver"].id
+        db.add_all(profiles)
+        await db.flush()
+
+        entries = [
+            EventEntry(
+                event_id=event.id,
+                driver_id=profile.id,
+                status=entry_status,
+                created_at=first_entry_time + timedelta(minutes=index),
+            )
+            for index, (profile, entry_status) in enumerate(zip(profiles, entry_statuses))
+        ]
+        entries[0].car_number = "07"
+        entries[0].car_model = "Test GT3"
+        entries[0].team_name = "Test Racing"
+        db.add_all(reversed(entries))
+        db.add(EventEntry(event_id=other_event.id, driver_id=profiles[0].id, status="registered"))
+        await db.commit()
+
+    headers = {
+        role: {"Authorization": f"Bearer {create_access_token(subject=user.id, role=role)}"}
+        for role, user in users.items()
+    }
+    base_url = "/api/v1/admin/racing/events"
+    entries_url = f"{base_url}/{event.id}/entries"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get(entries_url)).status_code == 401
+        assert (await client.get(entries_url, headers=headers["driver"])).status_code == 403
+
+        response = await client.get(entries_url, headers=headers["owner"])
+        assert response.status_code == 200, response.text
+        assert {"private", "no-store"} <= set(response.headers["Cache-Control"].split(", "))
+        roster = response.json()
+        assert [entry["id"] for entry in roster] == [entry.id for entry in entries]
+        assert [entry["status"] for entry in roster] == list(entry_statuses)
+        assert [entry["racing_name"] for entry in roster] == [profile.racing_name for profile in profiles]
+        assert roster[0]["car_number"] == "07"
+        assert roster[0]["car_model"] == "Test GT3"
+        assert roster[0]["team_name"] == "Test Racing"
+        assert roster[1]["car_number"] is None
+        assert datetime.fromisoformat(roster[0]["created_at"]) == first_entry_time
+        assert all(
+            set(entry) == {"id", "status", "racing_name", "car_number", "car_model", "team_name", "created_at"}
+            for entry in roster
+        )
+        for role in ("admin", "steward"):
+            staff_response = await client.get(entries_url, headers=headers[role])
+            assert staff_response.status_code == 200
+            assert staff_response.json() == roster
+
+        empty = await client.get(f"{base_url}/{empty_event.id}/entries", headers=headers["owner"])
+        assert empty.status_code == 200
+        assert empty.json() == []
+        missing = await client.get(f"{base_url}/missing/entries", headers=headers["owner"])
+        assert missing.status_code == 404

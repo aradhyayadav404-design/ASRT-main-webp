@@ -352,17 +352,9 @@ async def get_homepage_payload(
         )
         pit_shop_has_current_offers = bool(await db.scalar(select(current_offers.exists())))
 
-    page_out = SitePageOut.model_validate(page)
+    page_out = SitePageOut.from_public_page(page)
     if not pit_shop_visible_to_viewer:
         page_out.sections = [s for s in page_out.sections if s.section_type != "pit_stop_preview"]
-    # Never expose unpublished admin banner drafts or rollback history on the public homepage payload
-    for sec in page_out.sections:
-        if sec.section_type == "cinematic_hero" and isinstance(sec.content_json, dict):
-            sanitized = dict(sec.content_json)
-            sanitized.pop("banner_draft", None)
-            sanitized.pop("banner_previous_published", None)
-            sec.content_json = sanitized
-
     return HomePagePayload(
         brand=BrandSettingsOut.model_validate(brand),
         navigation=[NavigationItemOut.model_validate(n) for n in nav_rows],

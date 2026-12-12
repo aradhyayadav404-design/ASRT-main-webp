@@ -3,6 +3,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.models.cms import SitePage
+
 
 class BrandSettingsOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -116,6 +118,17 @@ class SitePageOut(BaseModel):
     status: str
     published_at: Optional[datetime]
     sections: list[PageSectionOut]
+
+    @classmethod
+    def from_public_page(cls, page: SitePage) -> "SitePageOut":
+        public_page = cls.model_validate(page)
+        for section in public_page.sections:
+            if section.section_type == "cinematic_hero":
+                section.content_json = {
+                    key: value for key, value in section.content_json.items()
+                    if key not in {"banner_draft", "banner_previous_published"}
+                }
+        return public_page
 
 
 class SiteConfigOut(BaseModel):

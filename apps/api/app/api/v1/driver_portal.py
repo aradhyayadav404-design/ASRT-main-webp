@@ -28,8 +28,9 @@ from app.models.drivers import (
     DriverSimulatorProfile,
     TeamMembershipRequest,
 )
-from app.models.racing import EventEntry, RaceResult, RacingEvent, racing_time_utc
+from app.models.racing import SEATED_ENTRY_STATUSES, EventEntry, RaceResult, RacingEvent, racing_time_utc
 from app.models.users import User
+from app.services.racing_eligibility import lock_racing_event, racing_registration_block_reason
 from app.services.sim_sync import (
     STEAM_SIMULATOR_APPIDS,
     iracing_adapter,
@@ -144,6 +145,13 @@ async def get_driver_dashboard(
 
     # Registered event entries + discoverable upcoming events
     now = datetime.now(timezone.utc)
+
+    def event_card(race: RacingEvent) -> dict:
+        return {
+            **RacingEventCardOut.from_event(race, now).model_dump(mode="json"),
+            "registration_block_reason": racing_registration_block_reason(race, user, driver, now=now),
+        }
+
     entries_res = await db.execute(
         select(EventEntry, RacingEvent)
         .join(RacingEvent, EventEntry.event_id == RacingEvent.id)
@@ -175,10 +183,7 @@ async def get_driver_dashboard(
         .order_by(RacingEvent.starts_at.asc())
         .limit(20)
     )
-    upcoming_events = [
-        RacingEventCardOut.from_event(e, now).model_dump(mode="json")
-        for e in upcoming_res.scalars().all()
-    ]
+    upcoming_events = [event_card(e) for e in upcoming_res.scalars()]
     selected_event = None
     if event is not None:
         selected_event = await db.scalar(
@@ -260,10 +265,7 @@ async def get_driver_dashboard(
         ],
         "registrations": registrations,
         "upcoming_events": upcoming_events,
-        "selected_event": (
-            RacingEventCardOut.from_event(selected_event, now).model_dump(mode="json")
-            if selected_event else None
-        ),
+        "selected_event": event_card(selected_event) if selected_event is not None else None,
         "race_history": race_history,
         "social_access": social_access,
         "notifications": [
@@ -879,11 +881,10 @@ async def register_for_event(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    evt = await lock_racing_event(db, event_id)
     driver = await _get_driver_for_user(user, db)
-    evt = (
-        await db.execute(select(RacingEvent).where(RacingEvent.id == event_id).with_for_update())
-    ).scalar_one_or_none()
-    if evt is None or evt.effective_status_at(datetime.now(timezone.utc)) != "registration_open":
+    now = datetime.now(timezone.utc)
+    if evt is None or evt.effective_status_at(now) != "registration_open":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Event is not currently open for registration.",
@@ -908,13 +909,17 @@ async def register_for_event(
             ),
         )
 
+    block_reason = racing_registration_block_reason(evt, user, driver, now=now)
+    if block_reason is not None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=block_reason)
+
     entry_status = "registered"
     if evt.max_entries is not None:
         active_count = (
             await db.execute(
                 select(func.count(EventEntry.id)).where(
                     EventEntry.event_id == evt.id,
-                    EventEntry.status.in_(["registered", "confirmed"]),
+                    EventEntry.status.in_(SEATED_ENTRY_STATUSES),
                 )
             )
         ).scalar_one() or 0
@@ -934,7 +939,7 @@ async def register_for_event(
         DriverNotification(
             driver_id=driver.id,
             category="racing",
-            title=f"Event Registration: {evt.title}",
+            title=f"Event Registration: {evt.title}"[:180],
             message=(
                 f"You've joined the waitlist for {evt.title}."
                 if entry_status == "waitlist"
@@ -954,6 +959,7 @@ async def withdraw_from_event(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await lock_racing_event(db, event_id)
     driver = await _get_driver_for_user(user, db)
     entry = (
         await db.execute(
@@ -962,6 +968,7 @@ async def withdraw_from_event(
                 EventEntry.driver_id == driver.id,
                 EventEntry.status != "withdrawn",
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if entry is None:

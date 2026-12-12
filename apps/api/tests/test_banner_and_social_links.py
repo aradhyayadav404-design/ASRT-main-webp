@@ -86,6 +86,14 @@ async def test_owner_homepage_banner_upload_crop_preview_publish_unpublish_rollb
             hero_before = next(s for s in home_before["page"]["sections"] if s["section_type"] == "cinematic_hero")
             assert "banner_draft" not in hero_before["content_json"]
             assert hero_before["content_json"].get("banner_published") is None
+            cms_before = (await client.get("/api/v1/cms/pages/home")).json()
+            public_hero = next(s for s in cms_before["sections"] if s["section_type"] == "cinematic_hero")
+            assert "banner_draft" not in public_hero["content_json"]
+            preview_url = "/api/v1/cms/admin/pages/home/preview"
+            assert (await client.get(preview_url)).status_code == 401
+            draft_preview = (await client.get(preview_url, headers=owner_hdr)).json()
+            draft_hero = next(s for s in draft_preview["sections"] if s["section_type"] == "cinematic_hero")
+            assert draft_hero["content_json"]["banner_draft"]["asset_id"] == b1_data["draft"]["asset_id"]
 
             # 3. Adjust crop focal-point & overlay opacity on DRAFT (still unpublished!)
             r_crop = await client.patch(
@@ -122,6 +130,9 @@ async def test_owner_homepage_banner_upload_crop_preview_publish_unpublish_rollb
             r_pub2 = await client.post("/api/v1/admin/homepage-banner/publish", headers=owner_hdr)
             assert r_pub2.status_code == 200
             assert r_pub2.json()["previous_published"]["image_url"] == pub1_url
+            cms_after = (await client.get("/api/v1/cms/pages/home")).json()
+            public_hero = next(s for s in cms_after["sections"] if s["section_type"] == "cinematic_hero")
+            assert "banner_previous_published" not in public_hero["content_json"]
 
             # 6. Unpublish -> public homepage has no published banner
             r_unpub = await client.post("/api/v1/admin/homepage-banner/unpublish", headers=owner_hdr)

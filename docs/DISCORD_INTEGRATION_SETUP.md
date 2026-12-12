@@ -83,4 +83,6 @@ Enable **Community** mode in Discord Server Settings (completely free, no Server
 The ASRT website operates independently even when the ARC bot is offline. For instant join/leave/rejoin sync:
 1. In `/admin` → **Staff, ARC & Health**, generate a scoped ARC Service Token (`drivers:verify`, `events:read`).
 2. Run `services/arc-bot/bot.py` with environment variables `DISCORD_BOT_TOKEN`, `DISCORD_GUILD_ID`, `ASRT_API_BASE_URL`, and `ASRT_ARC_SERVICE_TOKEN`.
-3. Leaving the server immediately triggers `member_leave` → instant State C access revocation; rejoining immediately restores verified State C access.
+3. For a linked driver, delivering `member_leave` revokes verified-member access. Delivering a subsequent join refreshes verification. If a delivery fails, use a fresh official-server check to reconcile membership.
+
+See the [ARC API v1 contract](ARC_API_V1.md) for scoped authentication, request examples, and delivery behaviour.

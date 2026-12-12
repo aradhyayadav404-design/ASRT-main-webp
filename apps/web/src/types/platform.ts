@@ -126,6 +126,14 @@ export interface NewsCard {
   published_at: string | null;
 }
 
+export const RACING_EVENT_ELIGIBILITY_LABELS = {
+  driver: "Any signed-in driver",
+  verified_member: "Verified ASRT members",
+  sim_shepherd: "Verified Sim Shepherds",
+} as const;
+
+export type RacingEventEligibility = keyof typeof RACING_EVENT_ELIGIBILITY_LABELS;
+
 export interface RacingEventCard {
   id: string;
   slug: string;
@@ -135,6 +143,7 @@ export interface RacingEventCard {
   track_name: string;
   car_class: string;
   status: string;
+  eligibility: RacingEventEligibility;
   is_featured: boolean;
   starts_at: string | null;
 }

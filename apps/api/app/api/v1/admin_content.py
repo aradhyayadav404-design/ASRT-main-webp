@@ -10,10 +10,11 @@ Complete Owner Admin Control Centre CRUD APIs:
 - ARC Service Tokens, Webhooks & System Health / Backup Status
 """
 
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, get_args
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.exceptions import RequestValidationError
@@ -30,10 +31,19 @@ from app.core.uploads import validate_banner_image_dimensions, validate_upload
 from app.models.cms import MediaAsset, PageSection, PageVersion, SitePage
 from app.models.content import ContactEnquiry, NewsArticle
 from app.models.directory import Collaborator, Partner, Sponsor
+from app.models.drivers import DriverNotification, DriverProfile
 from app.models.integrations import WebhookEndpoint
-from app.models.racing import EventEntry, RaceResult, RacingEvent, racing_time_utc
+from app.models.racing import (
+    SEATED_ENTRY_STATUSES,
+    EventEntry,
+    RaceResult,
+    RacingEvent,
+    RacingEventEligibility,
+    racing_time_utc,
+)
 from app.models.users import AdminAuditLog, ApiServiceToken, User
 from app.services.marketplace import make_slug, safe_http_url
+from app.services.racing_eligibility import lock_racing_event, racing_registration_block_reason
 
 router = APIRouter(prefix="/admin", tags=["Owner Admin Content, Staff & System"])
 
@@ -307,6 +317,7 @@ class RacingEventUpsertRequest(RacingEventScheduleRequest):
     simulator: str = Field(pattern=r"^(acc|lmu|iracing|ac|multi)$")
     track_name: str = Field(default="", max_length=160)
     car_class: str = Field(default="", max_length=120)
+    eligibility: RacingEventEligibility = "driver"
     max_entries: int | None = Field(default=None, ge=1, le=500)
     briefing_markdown: str = Field(default="", max_length=20_000)
     is_featured: bool = False
@@ -318,6 +329,48 @@ class RaceResultCreateRequest(BaseModel):
     laps_completed: int = Field(default=0, ge=0)
     points_awarded: int = Field(default=0, ge=0)
     status_flag: str = Field(default="finished", pattern=r"^(finished|dnf|dsq|dns)$")
+
+
+class RacingEventEntryOut(BaseModel):
+    id: str
+    racing_name: str
+    status: str
+    car_number: str | None
+    car_model: str | None
+    team_name: str | None
+    created_at: datetime
+
+
+def _racing_notification_link(event: RacingEvent) -> str:
+    return f"/drivers/portal?tab=events&event={event.id}"
+
+
+def _add_racing_notifications(
+    db: AsyncSession,
+    event: RacingEvent,
+    drivers: Iterable[str],
+    *,
+    title: str,
+    message: str,
+) -> None:
+    link = _racing_notification_link(event)
+    db.add_all(
+        DriverNotification(
+            driver_id=driver_id,
+            category="racing",
+            title=title,
+            message=message,
+            link_href=link,
+        )
+        for driver_id in drivers
+    )
+
+
+async def _lock_admin_race(db: AsyncSession, event_id: str) -> RacingEvent:
+    event = await lock_racing_event(db, event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="Racing event not found.")
+    return event
 
 
 @router.get("/racing/events")
@@ -344,6 +397,7 @@ async def admin_list_racing_events(
             "track_name": e.track_name,
             "car_class": e.car_class,
             "status": e.status,
+            "eligibility": e.eligibility,
             "effective_status": e.effective_status_at(now),
             **{field: racing_time_utc(getattr(e, field)) for field in EVENT_TIMING_FIELDS},
             "max_entries": e.max_entries,
@@ -354,6 +408,34 @@ async def admin_list_racing_events(
         }
         for e in rows
     ]
+
+
+@router.get("/racing/events/{event_id}/entries", response_model=list[RacingEventEntryOut])
+async def admin_list_racing_event_entries(
+    event_id: str,
+    db: AsyncSession = Depends(get_db),
+    _u: User = Depends(require_roles("owner", "admin", "steward")),
+):
+    if await db.scalar(select(RacingEvent.id).where(RacingEvent.id == event_id)) is None:
+        raise HTTPException(status_code=404, detail="Racing event not found.")
+
+    rows = (
+        await db.execute(
+            select(
+                EventEntry.id,
+                DriverProfile.racing_name,
+                EventEntry.status,
+                EventEntry.car_number,
+                EventEntry.car_model,
+                EventEntry.team_name,
+                EventEntry.created_at,
+            )
+            .join(DriverProfile, DriverProfile.id == EventEntry.driver_id)
+            .where(EventEntry.event_id == event_id)
+            .order_by(EventEntry.created_at, EventEntry.id)
+        )
+    ).mappings()
+    return [{**row, "created_at": racing_time_utc(row["created_at"])} for row in rows]
 
 
 @router.post("/racing/events", status_code=status.HTTP_201_CREATED)
@@ -375,6 +457,7 @@ async def admin_create_racing_event(
         track_name=payload.track_name.strip(),
         car_class=payload.car_class.strip(),
         status=payload.status,
+        eligibility=payload.eligibility,
         **payload.model_dump(include=set(EVENT_TIMING_FIELDS)),
         max_entries=payload.max_entries,
         briefing_markdown=payload.briefing_markdown,
@@ -389,13 +472,14 @@ async def admin_create_racing_event(
         resource_type="racing_event",
         resource_id=evt.id,
         request=request,
-        metadata={"title": evt.title, "status": evt.status},
+        metadata={"title": evt.title, "status": evt.status, "eligibility": evt.eligibility},
     )
     await db.commit()
     return {
         "id": evt.id,
         "slug": evt.slug,
         "status": evt.status,
+        "eligibility": evt.eligibility,
         "effective_status": evt.effective_status_at(datetime.now(timezone.utc)),
     }
 
@@ -408,14 +492,16 @@ async def admin_update_racing_event(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles("owner", "admin", "steward")),
 ):
-    evt = (await db.execute(select(RacingEvent).where(RacingEvent.id == event_id))).scalar_one_or_none()
-    if evt is None:
-        raise HTTPException(status_code=404, detail="Racing event not found.")
+    evt = await _lock_admin_race(db, event_id)
+    previous_status = evt.status
     updates = {
         field: value
         for field, value in payload.items()
         if field in RacingEventUpsertRequest.model_fields and field != "slug"
     }
+    if "eligibility" in updates and updates["eligibility"] not in get_args(RacingEventEligibility):
+        raise HTTPException(status_code=422, detail="Choose a valid race eligibility rule.")
+
     changed_timing_fields = updates.keys() & {"status", *EVENT_TIMING_FIELDS}
     if changed_timing_fields:
         timings = {field: racing_time_utc(getattr(evt, field)) for field in EVENT_TIMING_FIELDS}
@@ -427,6 +513,14 @@ async def admin_update_racing_event(
             ) from exc
         updates.update(schedule.model_dump(include=changed_timing_fields))
 
+    changed_schedule = any(
+        updates[field] != racing_time_utc(getattr(evt, field))
+        for field in updates.keys() & set(EVENT_TIMING_FIELDS)
+    )
+    changed_race_details = any(
+        updates[field] != getattr(evt, field)
+        for field in updates.keys() & {"track_name", "simulator", "car_class"}
+    )
     if updates:
         # Reject a concurrent save so separate partial edits cannot invalidate a validated schedule.
         result = await db.execute(
@@ -438,6 +532,25 @@ async def admin_update_racing_event(
         if result.rowcount != 1:
             raise HTTPException(status_code=409, detail="This event changed. Reload the events and try again.")
         await db.refresh(evt)
+    cancelled = evt.status == "cancelled" and previous_status != "cancelled"
+    published_change = evt.status not in {"draft", "cancelled"} and (changed_schedule or changed_race_details)
+    if cancelled or published_change:
+        entrants = await db.scalars(
+            select(EventEntry.driver_id)
+            .where(EventEntry.event_id == evt.id, EventEntry.status.in_((*SEATED_ENTRY_STATUSES, "waitlist")))
+            .distinct()
+        )
+        _add_racing_notifications(
+            db,
+            evt,
+            entrants,
+            title="Race cancelled" if cancelled else "Race details updated",
+            message=(
+                f"{evt.title} has been cancelled."
+                if cancelled
+                else f"The details for {evt.title} changed. Open the event to review the latest information."
+            ),
+        )
     _audit(
         db,
         actor=current_user,
@@ -445,14 +558,128 @@ async def admin_update_racing_event(
         resource_type="racing_event",
         resource_id=evt.id,
         request=request,
-        metadata={"status": evt.status},
+        metadata={"status": evt.status, "eligibility": evt.eligibility},
     )
     await db.commit()
     return {
         "id": evt.id,
         "status": evt.status,
         "effective_status": evt.effective_status_at(datetime.now(timezone.utc)),
+        "eligibility": evt.eligibility,
     }
+
+
+@router.post("/racing/events/{event_id}/entries/{entry_id}/confirm")
+async def admin_confirm_racing_entry(
+    event_id: str,
+    entry_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles("owner", "admin", "steward")),
+):
+    event = await _lock_admin_race(db, event_id)
+    entry_row = (
+        await db.execute(
+            select(EventEntry, DriverProfile, User)
+            .join(DriverProfile, DriverProfile.id == EventEntry.driver_id)
+            .outerjoin(User, User.id == DriverProfile.user_id)
+            .where(EventEntry.id == entry_id, EventEntry.event_id == event.id)
+            .with_for_update(of=EventEntry)
+        )
+    ).one_or_none()
+    if entry_row is None:
+        raise HTTPException(status_code=404, detail="Event entry not found.")
+    entry, driver, driver_user = entry_row
+    if entry.status == "confirmed":
+        return {"id": entry.id, "status": entry.status}
+
+    now = datetime.now(timezone.utc)
+    if event.effective_status_at(now) not in {"upcoming", "registration_open"}:
+        raise HTTPException(status_code=409, detail="Entries can only be confirmed before the race.")
+    if entry.status not in {"registered", "waitlist"}:
+        raise HTTPException(status_code=409, detail="Only registered or waitlisted entries can be confirmed.")
+    if driver_user is None:
+        raise HTTPException(status_code=409, detail="This entry has no linked driver account.")
+    block_reason = racing_registration_block_reason(event, driver_user, driver, now=now)
+    if block_reason:
+        raise HTTPException(status_code=409, detail=block_reason)
+
+    if entry.status == "waitlist" and event.max_entries is not None:
+        occupied = await db.scalar(
+            select(func.count(EventEntry.id)).where(
+                EventEntry.event_id == event.id, EventEntry.status.in_(SEATED_ENTRY_STATUSES)
+            )
+        )
+        if occupied >= event.max_entries:
+            raise HTTPException(status_code=409, detail="The grid is full. A place must be available to confirm a waitlisted driver.")
+
+    previous_status = entry.status
+    entry.status = "confirmed"
+    _add_racing_notifications(
+        db, event, [driver.id], title="Race entry confirmed",
+        message=f"Your place in {event.title} is confirmed.",
+    )
+    _audit(
+        db,
+        actor=current_user,
+        action="admin.racing.entry.confirm",
+        resource_type="event_entry",
+        resource_id=entry.id,
+        request=request,
+        metadata={"event_id": event.id, "previous_status": previous_status},
+    )
+    await db.commit()
+    return {"id": entry.id, "status": entry.status}
+
+
+@router.post("/racing/events/{event_id}/reminders")
+async def admin_send_racing_reminders(
+    event_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles("owner", "admin", "steward")),
+):
+    event = await _lock_admin_race(db, event_id)
+    now = datetime.now(timezone.utc)
+    starts_at = racing_time_utc(event.starts_at)
+    if starts_at is None or starts_at <= now or event.effective_status_at(now) not in {"upcoming", "registration_open"}:
+        raise HTTPException(status_code=409, detail="Portal reminders require an upcoming race with a start time.")
+
+    # Event locking serializes retries. Keep one reminder per driver per race.
+    title = "Race reminder"
+    already_notified = select(DriverNotification.driver_id).where(
+        DriverNotification.category == "racing",
+        DriverNotification.title == title,
+        DriverNotification.link_href == _racing_notification_link(event),
+    )
+    drivers = (await db.scalars(
+        select(EventEntry.driver_id)
+        .where(
+            EventEntry.event_id == event.id,
+            EventEntry.status.in_(SEATED_ENTRY_STATUSES),
+            EventEntry.driver_id.not_in(already_notified),
+        )
+        .distinct()
+    )).all()
+    if drivers:
+        _add_racing_notifications(
+            db,
+            event,
+            drivers,
+            title=title,
+            message=f"{event.title} starts on {starts_at:%d %b %Y at %H:%M UTC}.",
+        )
+        _audit(
+            db,
+            actor=current_user,
+            action="admin.racing.event.reminder",
+            resource_type="racing_event",
+            resource_id=event.id,
+            request=request,
+            metadata={"notified_count": len(drivers)},
+        )
+        await db.commit()
+    return {"notified_count": len(drivers)}
 
 
 @router.post("/racing/events/{event_id}/results", status_code=status.HTTP_201_CREATED)

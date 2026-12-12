@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -330,6 +331,25 @@ async def test_scheduled_publish_worker_publishes_due_articles():
         assert updated.published_at is not None
 
 
+def test_alembic_renders_postgres_migrations_with_url_encoded_password():
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head", "--sql"],
+        cwd=Path(__file__).resolve().parents[1],
+        env={
+            **os.environ,
+            "DATABASE_URL_SYNC": "postgresql+psycopg://asrt:example%40secret@127.0.0.1:5432/postgres?sslmode=require",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "CREATE TABLE discord_integration_state" in result.stdout
+    sql = result.stdout.lower()
+    assert "use_tls boolean default true" in sql
+    assert "discord_server_member_verified boolean default false" in sql
+    assert "pit_shop_public_enabled boolean default true" in sql
+
+
 def test_clean_alembic_migration_all_25_tables_and_isolated_backup_restore(tmp_path: Path):
     """
     1. Runs Alembic upgrade head on a brand-new empty SQLite database.
@@ -341,7 +361,7 @@ def test_clean_alembic_migration_all_25_tables_and_isolated_backup_restore(tmp_p
     api_dir = Path(__file__).resolve().parents[1]
     fresh_db = tmp_path / "fresh_migrated.db"
     env = {
-        **dict(__import__("os").environ),
+        **os.environ,
         "DATABASE_URL": f"sqlite+aiosqlite:///{fresh_db.as_posix()}",
         "DATABASE_URL_SYNC": f"sqlite:///{fresh_db.as_posix()}",
     }

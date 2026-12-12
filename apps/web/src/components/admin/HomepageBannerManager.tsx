@@ -16,8 +16,8 @@ import {
   Upload,
 } from "lucide-react";
 
+import { HeroSection } from "@/components/home/HeroSection";
 import { adminApi, type HomepageBannerState } from "@/lib/admin-api";
-import { resolveMediaUrl } from "@/lib/api";
 
 interface HomepageBannerManagerProps {
   onNotify: (type: "ok" | "err", text: string) => void;
@@ -25,13 +25,16 @@ interface HomepageBannerManagerProps {
 
 type PreviewViewport = "desktop" | "tablet" | "mobile";
 
-const DEFAULT_HERO_IMAGE = "/images/asrt-hero-gt3.jpg";
+async function readHomepageHero() {
+  const page = await adminApi.getHomepageEditorData();
+  const hero = page.sections.find((section) => section.section_type === "cinematic_hero");
+  if (!hero) throw new Error("Homepage hero section was not found.");
+  return hero;
+}
 
 export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) {
   const [state, setState] = useState<HomepageBannerState | null>(null);
-  const [heroSectionId, setHeroSectionId] = useState<string | null>(null);
-  const [heroContentJson, setHeroContentJson] = useState<Record<string, unknown>>({});
-  const [mobileOverrideUrl, setMobileOverrideUrl] = useState<string>("");
+  const [heroContentJson, setHeroContentJson] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [viewport, setViewport] = useState<PreviewViewport>("desktop");
@@ -59,21 +62,12 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
 
   const loadBannerState = useCallback(async () => {
     try {
-      const [data, homeCms] = await Promise.all([
+      const [data, hero] = await Promise.all([
         adminApi.getHomepageBanner(),
-        adminApi.getHomePageCms(),
+        readHomepageHero(),
       ]);
       syncFromState(data);
-      const pageObj = (homeCms.page || {}) as {
-        sections?: { id: string; section_type: string; content_json?: Record<string, unknown> }[];
-      };
-      const heroSec = (pageObj.sections || []).find((s) => s.section_type === "cinematic_hero");
-      if (heroSec) {
-        setHeroSectionId(heroSec.id);
-        const cj = heroSec.content_json || {};
-        setHeroContentJson(cj);
-        setMobileOverrideUrl(String(cj.hero_mobile_image_url || ""));
-      }
+      setHeroContentJson(hero.content_json);
     } catch (err) {
       onNotify("err", err instanceof Error ? err.message : "Could not load Hero Visual Studio.");
     } finally {
@@ -104,22 +98,22 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
     }
   }
 
+  async function saveMobileImage(imageUrl: string) {
+    const hero = await readHomepageHero();
+    const content = { ...hero.content_json, hero_mobile_image_url: imageUrl };
+    await adminApi.updateCmsSection(hero.id, { content_json: content });
+    setHeroContentJson(content);
+  }
+
   async function handleMobileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file || !heroSectionId) return;
+    if (!file || !heroContentJson) return;
     setBusy(true);
     try {
       const uploaded = await adminApi.uploadMedia(file, "banners", "ASRT Mobile Hero Banner");
-      await adminApi.updateCmsSection(heroSectionId, {
-        content_json: {
-          ...heroContentJson,
-          hero_mobile_image_url: uploaded.public_url,
-        },
-      });
-      setMobileOverrideUrl(uploaded.public_url);
+      await saveMobileImage(uploaded.public_url);
       setViewport("mobile");
-      await loadBannerState();
       onNotify("ok", `Uploaded dedicated mobile hero image "${file.name}".`);
     } catch (err) {
       onNotify("err", err instanceof Error ? err.message : "Mobile hero upload failed.");
@@ -129,17 +123,10 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
   }
 
   async function handleClearMobileImage() {
-    if (!heroSectionId) return;
+    if (!heroContentJson) return;
     setBusy(true);
     try {
-      await adminApi.updateCmsSection(heroSectionId, {
-        content_json: {
-          ...heroContentJson,
-          hero_mobile_image_url: "",
-        },
-      });
-      setMobileOverrideUrl("");
-      await loadBannerState();
+      await saveMobileImage("");
       onNotify("ok", "Cleared custom mobile hero image (mobile now uses desktop image).");
     } catch (err) {
       onNotify("err", err instanceof Error ? err.message : "Could not clear mobile image.");
@@ -181,6 +168,7 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
       }
       const updated = await adminApi.publishHomepageBanner();
       syncFromState(updated);
+      await loadBannerState();
       onNotify("ok", "Hero background published live! Previous version retained for safe rollback.");
     } catch (err) {
       onNotify("err", err instanceof Error ? err.message : "Publish failed.");
@@ -194,6 +182,7 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
     try {
       const updated = await adminApi.unpublishHomepageBanner();
       syncFromState(updated);
+      await loadBannerState();
       onNotify("ok", "Custom hero unpublished. Public homepage restored to built-in GT3 hero.");
     } catch (err) {
       onNotify("err", err instanceof Error ? err.message : "Unpublish failed.");
@@ -207,6 +196,7 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
     try {
       const updated = await adminApi.rollbackHomepageBanner();
       syncFromState(updated);
+      await loadBannerState();
       onNotify("ok", "Restored previous published hero background.");
     } catch (err) {
       onNotify("err", err instanceof Error ? err.message : "Rollback failed.");
@@ -225,12 +215,10 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
 
   const activeBanner = state?.draft || state?.published || null;
   const canRollback = Boolean(state?.can_rollback || state?.previous_published?.image_url);
-  const previewSrc =
-    viewport === "mobile" && mobileOverrideUrl
-      ? resolveMediaUrl(mobileOverrideUrl)
-      : activeBanner?.image_url
-        ? resolveMediaUrl(activeBanner.image_url)
-        : DEFAULT_HERO_IMAGE;
+  const mobileOverrideUrl =
+    typeof heroContentJson?.hero_mobile_image_url === "string" ? heroContentJson.hero_mobile_image_url : "";
+  const previewMobileOverride =
+    mobileOverrideUrl !== state?.published?.image_url ? mobileOverrideUrl : "";
 
   const viewportFrameClass =
     viewport === "desktop"
@@ -284,18 +272,18 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
 
           <label className="inline-flex cursor-pointer items-center gap-2 border border-asrt-gold/50 bg-asrt-gold/10 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-asrt-goldLight transition-colors hover:bg-asrt-gold/20">
             <Smartphone className="h-3.5 w-3.5" />
-            <span>{mobileOverrideUrl ? "Replace Mobile Hero" : "Upload Mobile Hero"}</span>
+            <span>{previewMobileOverride ? "Replace Mobile Hero" : "Upload Mobile Hero"}</span>
             <input
               type="file"
               accept="image/png,image/jpeg,image/webp"
-              disabled={busy}
+              disabled={busy || !heroContentJson}
               onChange={handleMobileUpload}
               className="sr-only"
               aria-label="Upload optional separate mobile hero image"
             />
           </label>
 
-          {mobileOverrideUrl && (
+          {previewMobileOverride && (
             <button
               type="button"
               disabled={busy}
@@ -346,8 +334,8 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
               <span className="text-asrt-muted">No Custom Draft</span>
             )}
             {" · "}
-            <span className={mobileOverrideUrl ? "text-emerald-300" : "text-asrt-muted"}>
-              {mobileOverrideUrl ? "Mobile Image Set" : "Mobile Uses Desktop"}
+            <span className={previewMobileOverride ? "text-emerald-300" : "text-asrt-muted"}>
+              {previewMobileOverride ? "Mobile Image Set" : "Mobile Uses Desktop"}
             </span>
           </p>
         </div>
@@ -395,6 +383,7 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
                     type="button"
                     role="tab"
                     aria-selected={active}
+                    aria-controls="homepage-hero-device-preview"
                     onClick={() => setViewport(vp.key)}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-mono text-[10px] uppercase transition-colors ${
                       active
@@ -413,46 +402,37 @@ export function HomepageBannerManager({ onNotify }: HomepageBannerManagerProps) 
           <div className="border border-white/12 bg-[#050608] p-4">
             <div
               onClick={handleCanvasClick}
+              id="homepage-hero-device-preview"
+              role="tabpanel"
+              aria-label={`${viewport} homepage hero preview`}
               className={`relative cursor-crosshair overflow-hidden border border-white/15 bg-black ${viewportFrameClass}`}
             >
-              <img
-                src={previewSrc}
-                alt={altText}
-                style={{
-                  objectPosition: `${focalX}% ${focalY}%`,
-                  transform: `scale(${zoom})`,
-                }}
-                className="h-full w-full object-cover"
-              />
-              <div
-                className="pointer-events-none absolute inset-0 bg-[#07080A]"
-                style={{ opacity: overlayOpacity }}
-              />
-              <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#07080A]/90 via-[#07080A]/45 to-transparent" />
-
-              {/* Focal Reticle */}
+              <div className="pointer-events-none absolute inset-0 [container-type:inline-size]">
+                <HeroSection
+                  section={{
+                    content_json: {
+                      ...heroContentJson,
+                      hero_mobile_image_url: previewMobileOverride,
+                    },
+                  }}
+                  preview={{
+                    viewport,
+                    banner: {
+                      image_url: activeBanner?.image_url,
+                      focal_x: focalX,
+                      focal_y: focalY,
+                      zoom,
+                      overlay_opacity: overlayOpacity,
+                      alt_text: altText,
+                    },
+                  }}
+                />
+              </div>
               <span
                 aria-hidden="true"
                 style={{ left: `${focalX}%`, top: `${focalY}%` }}
-                className="pointer-events-none absolute h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-asrt-gold bg-asrt-gold/20 shadow"
+                className="pointer-events-none absolute z-10 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-asrt-gold bg-asrt-gold/20 shadow"
               />
-
-              {/* Accurate Asymmetric Left Editorial Preview */}
-              <div className="pointer-events-none absolute inset-0 flex flex-col justify-center px-6 text-left">
-                <span className="font-mono text-[8px] uppercase tracking-[0.26em] text-asrt-goldLight">
-                  PREVIEW · {viewport.toUpperCase()}
-                </span>
-                <p
-                  className={`mt-1.5 font-display font-extrabold uppercase leading-[0.92] text-white ${
-                    viewport === "mobile" ? "text-2xl" : "text-3xl sm:text-4xl"
-                  }`}
-                >
-                  ONE TEAM, ONE TERRITORY
-                </p>
-                <p className="mt-1.5 text-[11px] text-white/80">
-                  Engineered for the grid. Built for the racers.
-                </p>
-              </div>
             </div>
           </div>
         </div>

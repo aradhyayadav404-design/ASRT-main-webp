@@ -4,6 +4,6 @@ This standalone service connects the official ASRT Discord server to the ASRT ba
 
 - **Zero Mandatory Recurring Cost:** Runs locally or as a lightweight Docker/systemd process on the Oracle Always Free server.
 - **Website Independence:** The ASRT public website and backend continue functioning normally even when this bot is stopped or offline.
-- **Fail-Closed Verification:** Leaving the Discord server triggers immediate State C access revocation on the ASRT backend.
+- **Membership updates:** A delivered leave event revokes verified-member access. During a delivery outage, verification expires at the configured cutoff unless a trusted check refreshes it.
 
-See [docs/DISCORD_INTEGRATION_SETUP.md](../../docs/DISCORD_INTEGRATION_SETUP.md) for full Owner setup instructions.
+[Discord owner setup](../../docs/DISCORD_INTEGRATION_SETUP.md) · [ARC API v1 contract](../../docs/ARC_API_V1.md)

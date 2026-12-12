@@ -37,10 +37,10 @@ def upgrade() -> None:
         sa.Column("smtp_port", sa.Integer(), nullable=False, server_default="587"),
         sa.Column("smtp_username", sa.String(length=255), nullable=False, server_default=""),
         sa.Column("encrypted_smtp_password", sa.Text(), nullable=False, server_default=""),
-        sa.Column("use_tls", sa.Boolean(), nullable=False, server_default=sa.text("1")),
-        sa.Column("is_verified", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+        sa.Column("use_tls", sa.Boolean(), nullable=False, server_default=sa.true()),
+        sa.Column("is_verified", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+        sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column("last_test_status", sa.String(length=32), nullable=False, server_default="never"),
         sa.Column("last_test_error", sa.Text(), nullable=False, server_default=""),
         sa.Column("last_tested_at", sa.DateTime(timezone=True), nullable=True),
@@ -108,7 +108,7 @@ def upgrade() -> None:
                 "discord_server_member_verified",
                 sa.Boolean(),
                 nullable=False,
-                server_default=sa.text("0"),
+                server_default=sa.false(),
             )
         )
         batch_op.add_column(
@@ -134,19 +134,19 @@ def upgrade() -> None:
     # 5. Extend newsletter_subscribers for double opt-in verification & category preferences
     with op.batch_alter_table("newsletter_subscribers") as batch_op:
         batch_op.add_column(
-            sa.Column("is_verified", sa.Boolean(), nullable=False, server_default=sa.text("0"))
+            sa.Column("is_verified", sa.Boolean(), nullable=False, server_default=sa.false())
         )
         batch_op.add_column(sa.Column("verification_token", sa.String(length=128), nullable=True))
         batch_op.add_column(sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True))
         batch_op.add_column(
-            sa.Column("subscribed_pit_shop", sa.Boolean(), nullable=False, server_default=sa.text("0"))
+            sa.Column("subscribed_pit_shop", sa.Boolean(), nullable=False, server_default=sa.false())
         )
         batch_op.add_column(
             sa.Column(
                 "subscribed_community_events",
                 sa.Boolean(),
                 nullable=False,
-                server_default=sa.text("1"),
+                server_default=sa.true(),
             )
         )
         batch_op.add_column(

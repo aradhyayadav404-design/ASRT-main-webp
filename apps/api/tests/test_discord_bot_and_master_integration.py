@@ -149,6 +149,7 @@ async def test_discord_bot_guild_verification_role_hierarchy_duplicates_and_staf
         await db.refresh(drv)
         owner_id, u_drv_id, drv_id = owner.id, u_drv.id, drv.id
         owner_hdr = {"Authorization": f"Bearer {create_access_token(subject=owner.id, role='owner')}"}
+        driver_hdr = {"Authorization": f"Bearer {create_access_token(subject=u_drv_id, role='driver')}"}
 
     try:
         async with _async_client() as client:
@@ -229,55 +230,76 @@ async def test_discord_bot_guild_verification_role_hierarchy_duplicates_and_staf
                         await db.refresh(drv_row)
                         assert drv_row.discord_server_member_verified is False
 
-            # 4. Event-driven ARC member_join / member_leave / member_rejoin + Guild ID enforcement
+            # 4. The companion's membership event contract and its effect on the website session.
+            token_url = "/api/v1/integrations/admin/service-tokens"
             r_tok = await client.post(
-                "/api/v1/integrations/admin/service-tokens",
+                token_url,
                 headers=owner_hdr,
                 json={"name": "ARC Event Bot", "service_type": "arc_bot", "scopes": ["drivers:verify"]},
             )
             assert r_tok.status_code == 201
-            tok_id = r_tok.json()["id"]
             arc_hdr = {"Authorization": f"Bearer {r_tok.json()['raw_token']}"}
+            read_token = await client.post(
+                token_url,
+                headers=owner_hdr,
+                json={"name": "ARC Event Feed Reader", "service_type": "arc_bot", "scopes": ["events:read"]},
+            )
+            assert read_token.status_code == 201
+            read_hdr = {"Authorization": f"Bearer {read_token.json()['raw_token']}"}
+
+            arc_event_url = "/api/v1/integrations/arc/discord-event"
+            linked_member = {
+                "event_type": "member_join",
+                "guild_id": "900000000000000001",
+                "discord_user_id": "600000000000000001",
+                "discord_username": "bot_racer",
+                "role_ids": ["700000000000000001"],
+            }
 
             with patch("app.core.config.get_settings", return_value=bot_cfg):
-                # Wrong guild_id MUST be rejected (403)
                 r_wrong_guild = await client.post(
-                    "/api/v1/integrations/arc/discord-event",
+                    arc_event_url,
                     headers=arc_hdr,
-                    json={
-                        "event_type": "member_join",
-                        "guild_id": "999999999999999999",
-                        "discord_user_id": "600000000000000001",
-                    },
+                    json={**linked_member, "guild_id": "999999999999999999"},
                 )
                 assert r_wrong_guild.status_code == 403
 
-                # Valid member_rejoin restores verified State C
-                r_rejoin = await client.post(
-                    "/api/v1/integrations/arc/discord-event",
-                    headers=arc_hdr,
-                    json={
-                        "event_type": "member_rejoin",
-                        "guild_id": "900000000000000001",
-                        "discord_user_id": "600000000000000001",
-                        "discord_username": "bot_racer_rejoined",
-                    },
-                )
-                assert r_rejoin.status_code == 200
-                assert r_rejoin.json()["discord_server_member_verified"] is True
+                wrong_scope = await client.post(arc_event_url, headers=read_hdr, json=linked_member)
+                assert wrong_scope.status_code == 403
+                assert (await client.get("/api/v1/auth/me", headers=driver_hdr)).json()["access_state"] == "steam_only"
 
-                # Valid member_leave revokes State C immediately
-                r_leave = await client.post(
-                    "/api/v1/integrations/arc/discord-event",
+                unmatched = await client.post(
+                    arc_event_url,
                     headers=arc_hdr,
-                    json={
-                        "event_type": "member_leave",
-                        "guild_id": "900000000000000001",
-                        "discord_user_id": "600000000000000001",
-                    },
+                    json={**linked_member, "discord_user_id": "600000000000000902"},
                 )
-                assert r_leave.status_code == 200
-                assert r_leave.json()["discord_server_member_verified"] is False
+                assert unmatched.status_code == 200
+                assert unmatched.json() == {
+                    "processed": True,
+                    "matched_driver": False,
+                    "event_type": "member_join",
+                }
+
+                # Discord's join callback is used both for newcomers and returning members.
+                for event_type, verified in (
+                    ("member_join", True),
+                    ("member_leave", False),
+                    ("member_join", True),
+                    ("member_rejoin", True),
+                ):
+                    response = await client.post(
+                        arc_event_url, headers=arc_hdr, json={**linked_member, "event_type": event_type}
+                    )
+                    assert response.status_code == 200
+                    assert response.json()["matched_driver"] is True
+                    assert response.json()["discord_server_member_verified"] is verified
+                    assert bool(response.json()["verified_at"]) is verified
+
+                    expected = "verified_member" if verified else "steam_only"
+                    session = await client.get("/api/v1/auth/me", headers=driver_hdr)
+                    assert session.json()["access_state"] == expected
+                    friends = await client.get("/api/v1/social/friends", headers=driver_hdr)
+                    assert friends.status_code == (200 if verified else 403)
     finally:
         async with AsyncSessionLocal() as db:
             # Reset test role IDs cleanly
@@ -287,7 +309,9 @@ async def test_discord_bot_guild_verification_role_hierarchy_duplicates_and_staf
                 ).scalar_one_or_none()
                 if row:
                     row.discord_role_id = ""
-            await db.execute(delete(ApiServiceToken).where(ApiServiceToken.name == "ARC Event Bot"))
+            await db.execute(
+                delete(ApiServiceToken).where(ApiServiceToken.name.in_(["ARC Event Bot", "ARC Event Feed Reader"]))
+            )
             await db.execute(delete(DriverProfile).where(DriverProfile.id == drv_id))
             await db.execute(delete(User).where(User.id.in_([owner_id, u_drv_id])))
             await db.commit()
