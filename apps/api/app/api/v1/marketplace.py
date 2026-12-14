@@ -8,13 +8,15 @@ Rules:
 - Clicks are tracked strictly via central redirect (/go/{offer_id}) as clicks — never confirmed sales.
 """
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
-from sqlalchemy import select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, selectinload
 
 from app.core.access_policy import get_pit_shop_visibility, require_pit_shop_access
 from app.core.database import get_db
@@ -24,7 +26,10 @@ from app.models.marketplace import (
     Retailer,
     RetailerOffer,
 )
-from app.services.marketplace import is_offer_stale, safe_http_url
+from app.services.marketplace import (
+    STALE_OFFER_DAYS, catalogue_categories, category_key, category_members, hidden_categories,
+    safe_http_url, unavailable_price,
+)
 
 router = APIRouter(prefix="/public/pit-stop", tags=["ASRT Pit Stop Marketplace"])
 
@@ -33,21 +38,6 @@ AFFILIATE_DISCLOSURE = (
     "ASRT does not own, stock, dispatch, or sell listed products — purchases happen directly with each retailer. "
     "Some outbound links marked 'Affiliate Link' may earn ASRT a commission at no extra cost to you."
 )
-
-CATEGORY_GROUPS: dict[str, set[str]] = {
-    "wheelbase": {"wheelbase"},
-    "steering_wheel": {"steering_wheel"},
-    "pedals": {"pedals"},
-    "cockpit": {"cockpit", "wheel_stand"},
-    "seat": {"seat"},
-    "shifters_handbrakes": {"shifter", "handbrake", "shifters_handbrakes"},
-    "shifter": {"shifter"},
-    "handbrake": {"handbrake"},
-    "monitor": {"monitor"},
-    "accessory": {"accessory"},
-    "other": {"other", "3d_printed", "bundle"},
-    "bundle": {"bundle"},
-}
 
 AVAILABILITY_PRIORITY = {
     "in_stock": 0,
@@ -67,6 +57,9 @@ def _active_published_offers(product: CanonicalProduct) -> list[RetailerOffer]:
 
 
 def _serialize_offer(offer: RetailerOffer) -> dict[str, Any]:
+    stale = unavailable_price(offer)
+    affiliate = bool(offer.is_affiliate_approved and offer.retailer.affiliate_status == "approved"
+                     and safe_http_url(offer.affiliate_url))
     return {
         "id": offer.id,
         "retailer_id": offer.retailer_id,
@@ -74,21 +67,22 @@ def _serialize_offer(offer: RetailerOffer) -> dict[str, Any]:
         "retailer_name": offer.retailer.name if offer.retailer else "",
         "retailer_country": offer.retailer.country_code if offer.retailer else "IN",
         "retailer_title": offer.retailer_title,
-        "price_inr": offer.price_inr,
-        "mrp_inr": offer.mrp_inr,
+        "price_inr": None if stale else offer.price_inr,
+        "mrp_inr": None if stale else offer.mrp_inr,
         "currency": offer.currency,
-        "availability_status": offer.availability_status,
-        "shipping_info": offer.shipping_info,
-        "is_affiliate_approved": offer.is_affiliate_approved,
+        "availability_status": "check_retailer" if stale else offer.availability_status,
+        "shipping_info": "" if stale else offer.shipping_info,
+        "retailer_domain": urlparse(safe_http_url(offer.retailer_product_url)).hostname or "",
+        "is_affiliate_approved": affiliate,
         "link_disclosure": (
             "Affiliate Link (Approved Partner)"
-            if offer.is_affiliate_approved
+            if affiliate
             else "Standard Retailer Link (Non-Affiliate)"
         ),
         "redirect_url": f"/api/v1/public/pit-stop/go/{offer.id}",
         "image_url": offer.image_url,
         "last_synced_at": offer.last_synced_at.isoformat(),
-        "is_stale": is_offer_stale(offer.last_synced_at),
+        "is_stale": stale,
         "source_type": offer.source_type,
     }
 
@@ -134,67 +128,88 @@ async def list_canonical_products(
             detail="Minimum price must be less than or equal to maximum price.",
         )
 
+    categories = await catalogue_categories(db)
+    # Apply visibility to both the ranked products and each offer returned in a card.
     query = (
         select(CanonicalProduct)
-        .options(selectinload(CanonicalProduct.offers).selectinload(RetailerOffer.retailer))
-        .where(CanonicalProduct.is_published.is_(True))
+        .join(CanonicalProduct.offers)
+        .join(RetailerOffer.retailer)
+        .where(CanonicalProduct.is_published.is_(True),
+               CanonicalProduct.category.notin_(hidden_categories(categories)),
+               RetailerOffer.offer_status == "published", Retailer.is_active.is_(True))
     )
     if not include_test:
-        query = query.where(CanonicalProduct.is_test_data.is_(False))
+        query = query.where(CanonicalProduct.is_test_data.is_(False),
+                            RetailerOffer.is_test_data.is_(False), Retailer.is_test_data.is_(False))
     if category:
-        cat_norm = category.lower().strip()
-        allowed_cats = CATEGORY_GROUPS.get(cat_norm, {cat_norm})
-        query = query.where(CanonicalProduct.category.in_(allowed_cats))
+        query = query.where(CanonicalProduct.category.in_(category_members(category.lower().strip())))
+    if retailer and retailer.strip():
+        query = query.where(func.lower(Retailer.slug) == retailer.lower().strip())
 
-    rows = (await db.execute(query)).scalars().unique().all()
-
-    cards: list[dict[str, Any]] = []
+    current = and_(
+        RetailerOffer.feed_unavailable.is_(False), RetailerOffer.currency == "INR", RetailerOffer.price_inr > 0,
+        RetailerOffer.last_synced_at >= datetime.now(timezone.utc) - timedelta(days=STALE_OFFER_DAYS),
+    )
+    # Keep the filter options independent of search, brand and price selection.
+    facets = query.with_only_columns(
+        CanonicalProduct.brand, CanonicalProduct.category, func.max(case((current, 1), else_=0)),
+    ).group_by(CanonicalProduct.brand, CanonicalProduct.category)
     available_brands: dict[str, str] = {}
     price_filter_available = False
-    filter_by_price = min_price_inr is not None or max_price_inr is not None
-    q_norm = (q or "").strip().lower()
-    retailer_norm = (retailer or "").strip().lower()
-    brand_norm = (brand or "").strip().casefold()
+    for name, kind, has_price in await db.execute(facets):
+        if name.strip():
+            available_brands.setdefault(name.strip().casefold(), name.strip())
+        price_filter_available |= bool(has_price)
+        key = category_key(kind)
+        if key not in categories:
+            categories[key] = {"key": key, "label": key.replace("_", " ").title(), "note": "", "is_enabled": True}
 
-    for cp in rows:
-        offers = _active_published_offers(cp)
-        if not include_test:
-            offers = [o for o in offers if not o.is_test_data and not o.retailer.is_test_data]
-        if not offers:
-            continue
+    if brand and brand.strip():
+        query = query.where(func.lower(func.trim(CanonicalProduct.brand)) == brand.lower().strip())
+    term = (q or "").lower().strip()
+    if term:
+        searchable = (CanonicalProduct.brand + " " + CanonicalProduct.name + " " + CanonicalProduct.model
+                      + " " + CanonicalProduct.variant + " " + CanonicalProduct.category + " " + CanonicalProduct.description)
+        matches = {alias for key, row in categories.items() if term in row["label"].lower()
+                   for alias in category_members(key)}
+        query = query.where(or_(func.lower(searchable).contains(term, autoescape=True),
+                                CanonicalProduct.category.in_(matches)))
+    if min_price_inr is not None:
+        query = query.where(current, RetailerOffer.price_inr >= min_price_inr)
+    if max_price_inr is not None:
+        query = query.where(current, RetailerOffer.price_inr <= max_price_inr)
 
-        product_brand = cp.brand.strip()
-        if product_brand:
-            available_brands.setdefault(product_brand.casefold(), product_brand)
-        if not price_filter_available:
-            price_filter_available = any(o.price_inr > 0 and o.currency.upper() == "INR" for o in offers)
+    # Rank on the cheapest eligible offer. Ignore sponsorship, put unknown prices
+    # last in both directions, and page the product IDs before loading any offers.
+    cheapest = func.min(case((current, RetailerOffer.price_inr)))
+    ordering = []
+    if sort == "availability":
+        rank = case(AVAILABILITY_PRIORITY, value=RetailerOffer.availability_status, else_=5)
+        ordering.append(func.min(case((current, rank), else_=5)))
+    ordering.extend([(cheapest.desc() if sort == "price_desc" else cheapest.asc()).nulls_last(),
+                     CanonicalProduct.name, CanonicalProduct.id])
+    page = (query.with_only_columns(CanonicalProduct.id, func.count().over().label("total"),
+                                    func.row_number().over(order_by=ordering).label("position"))
+            .group_by(CanonicalProduct.id, CanonicalProduct.name)
+            .order_by(*ordering).offset(offset).limit(limit).subquery())
+    page_query = (query.add_columns(page.c.total)
+                  .join(page, CanonicalProduct.id == page.c.id)
+                  .options(contains_eager(CanonicalProduct.offers).contains_eager(RetailerOffer.retailer))
+                  .order_by(page.c.position, RetailerOffer.id))
+    rows = (await db.execute(page_query)).unique().all()
+    total = rows[0].total if rows else 0
+    if not rows and offset:
+        total = await db.scalar(query.with_only_columns(func.count(func.distinct(CanonicalProduct.id))))
 
-        if brand_norm and product_brand.casefold() != brand_norm:
-            continue
-        if q_norm:
-            haystack = f"{cp.brand} {cp.name} {cp.model} {cp.variant} {cp.category}".lower()
-            if q_norm not in haystack:
-                continue
-
-        if filter_by_price:
-            offers = [
-                o for o in offers
-                if o.currency.upper() == "INR"
-                and o.price_inr > 0
-                and (min_price_inr is None or o.price_inr >= min_price_inr)
-                and (max_price_inr is None or o.price_inr <= max_price_inr)
-                and (not retailer_norm or o.retailer.slug.lower() == retailer_norm)
-            ]
-            if not offers:
-                continue
-        elif retailer_norm and not any(o.retailer.slug.lower() == retailer_norm for o in offers):
-            continue
-
-        offers_sorted = sorted(offers, key=lambda o: o.price_inr)
-        min_price = offers_sorted[0].price_inr
-        max_price = offers_sorted[-1].price_inr
+    cards: list[dict[str, Any]] = []
+    for cp, _ in rows:
+        key = category_key(cp.category)
+        offers_sorted = sorted(cp.offers, key=lambda o: (unavailable_price(o), o.price_inr))
+        fresh = [o for o in offers_sorted if not unavailable_price(o)]
+        min_price = fresh[0].price_inr if fresh else None
+        max_price = fresh[-1].price_inr if fresh else None
         best_avail = min(
-            AVAILABILITY_PRIORITY.get(o.availability_status, 5) for o in offers_sorted
+            (AVAILABILITY_PRIORITY.get(o.availability_status, 5) for o in fresh), default=5,
         )
         cards.append(
             {
@@ -205,6 +220,8 @@ async def list_canonical_products(
                 "model": cp.model,
                 "variant": cp.variant,
                 "category": cp.category,
+                "category_label": categories[key]["label"],
+                "description": cp.description,
                 "image_url": cp.image_url or offers_sorted[0].image_url or "",
                 "min_price_inr": min_price,
                 "max_price_inr": max_price,
@@ -214,34 +231,21 @@ async def list_canonical_products(
                     (k for k, v in AVAILABILITY_PRIORITY.items() if v == best_avail),
                     "check_retailer",
                 ),
-                "has_stale_offer": any(is_offer_stale(o.last_synced_at) for o in offers_sorted),
+                "has_stale_offer": len(fresh) != len(offers_sorted),
                 "sponsored_label": cp.sponsored_label,
                 "is_test_data": cp.is_test_data,
                 "offers": [_serialize_offer(o) for o in offers_sorted],
-                "_avail_rank": best_avail,
             }
         )
-
-    # Strictly preserve honest sorting: sponsored_label NEVER distorts price_asc / price_desc
-    if sort == "price_asc":
-        cards.sort(key=lambda c: (c["min_price_inr"], c["name"]))
-    elif sort == "price_desc":
-        cards.sort(key=lambda c: (-c["min_price_inr"], c["name"]))
-    elif sort == "availability":
-        cards.sort(key=lambda c: (c["_avail_rank"], c["min_price_inr"], c["name"]))
-
-    total = len(cards)
-    page_items = cards[offset : offset + limit]
-    for item in page_items:
-        item.pop("_avail_rank", None)
 
     return {
         "disclosure": AFFILIATE_DISCLOSURE,
         "admin_preview_hidden": admin_preview,
         "total": total,
+        "categories": [row for row in categories.values() if row["is_enabled"]],
         "available_brands": sorted(available_brands.values(), key=str.casefold),
         "price_filter_available": price_filter_available,
-        "products": page_items,
+        "products": cards,
     }
 
 
@@ -259,13 +263,16 @@ async def get_canonical_product_detail(
             .where(CanonicalProduct.slug == slug, CanonicalProduct.is_published.is_(True))
         )
     ).scalar_one_or_none()
-    if cp is None or (cp.is_test_data and not include_test):
+    categories = await catalogue_categories(db)
+    if cp is None or (cp.is_test_data and not include_test) or cp.category in hidden_categories(categories):
         raise HTTPException(status_code=404, detail="Product not found.")
 
     offers = _active_published_offers(cp)
     if not include_test:
         offers = [o for o in offers if not o.is_test_data and not o.retailer.is_test_data]
-    offers.sort(key=lambda o: o.price_inr)
+    if not offers:
+        raise HTTPException(status_code=404, detail="Product unavailable.")
+    offers.sort(key=lambda o: (unavailable_price(o), o.price_inr))
 
     # Increment real product & active offer view counts
     cp.view_count += 1
@@ -284,13 +291,15 @@ async def get_canonical_product_detail(
             "model": cp.model,
             "variant": cp.variant,
             "category": cp.category,
+            "category_label": categories.get(category_key(cp.category), {}).get("label", cp.category.replace("_", " ")),
+            "description": cp.description,
             "specs": cp.specs_json,
             "compatible_accessories": cp.compatible_accessories_json,
             "image_url": cp.image_url or (offers[0].image_url if offers else ""),
             "view_count": cp.view_count,
             "sponsored_label": cp.sponsored_label,
             "is_test_data": cp.is_test_data,
-            "min_price_inr": offers[0].price_inr if offers else None,
+            "min_price_inr": None if unavailable_price(offers[0]) else offers[0].price_inr,
             "offer_count": len(offers),
             "offers": [_serialize_offer(o) for o in offers],
         },
@@ -303,9 +312,14 @@ async def list_public_retailers(
     _admin_preview: bool = Depends(require_pit_shop_access),
     db: AsyncSession = Depends(get_db),
 ):
-    query = select(Retailer).where(Retailer.is_active.is_(True))
+    categories = await catalogue_categories(db)
+    query = (select(Retailer).join(RetailerOffer).join(CanonicalProduct)
+             .where(Retailer.is_active.is_(True), RetailerOffer.offer_status == "published",
+                    CanonicalProduct.is_published.is_(True),
+                    CanonicalProduct.category.notin_(hidden_categories(categories))).distinct())
     if not include_test:
-        query = query.where(Retailer.is_test_data.is_(False))
+        query = query.where(Retailer.is_test_data.is_(False), RetailerOffer.is_test_data.is_(False),
+                            CanonicalProduct.is_test_data.is_(False))
     rows = (await db.execute(query.order_by(Retailer.name.asc()))).scalars().all()
     return [
         {
@@ -343,6 +357,9 @@ async def redirect_to_retailer_offer(
     if (
         offer is None
         or offer.offer_status != "published"
+        or offer.canonical_product is None
+        or not offer.canonical_product.is_published
+        or offer.canonical_product.category in hidden_categories(await catalogue_categories(db))
         or offer.retailer is None
         or not offer.retailer.is_active
         or (
@@ -368,7 +385,8 @@ async def redirect_to_retailer_offer(
     if not destination:
         raise HTTPException(status_code=400, detail="Retailer destination URL is invalid.")
 
-    referrer = (request.headers.get("referer") or "")[:255]
+    # Do not retain query strings, sign-in tokens or arbitrary external referrers.
+    referrer = f"/pit-shop/{offer.canonical_product.slug}"
     db.add(
         AffiliateClickEvent(
             offer_id=offer.id,

@@ -6,11 +6,13 @@ from app.api.v1 import (
     admin_platform,
     auth,
     cms,
+    driver_delivery,
     driver_portal,
     email_system,
     health,
     integrations,
     marketplace,
+    notifications,
     public,
     social,
 )
@@ -28,3 +30,5 @@ api_router.include_router(admin_drivers.router)
 api_router.include_router(admin_platform.router)
 api_router.include_router(admin_content.router)
 api_router.include_router(integrations.router)
+api_router.include_router(notifications.router)
+api_router.include_router(driver_delivery.router)

@@ -10,7 +10,6 @@ Complete Owner Admin Control Centre CRUD APIs:
 - ARC Service Tokens, Webhooks & System Health / Backup Status
 """
 
-from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -31,7 +30,8 @@ from app.core.uploads import validate_banner_image_dimensions, validate_upload
 from app.models.cms import MediaAsset, PageSection, PageVersion, SitePage
 from app.models.content import ContactEnquiry, NewsArticle
 from app.models.directory import Collaborator, Partner, Sponsor
-from app.models.drivers import DriverNotification, DriverProfile
+from app.models.drivers import DriverProfile
+from app.services.notifications import race_notice, remind_entrants
 from app.models.integrations import WebhookEndpoint
 from app.models.racing import (
     SEATED_ENTRY_STATUSES,
@@ -42,6 +42,7 @@ from app.models.racing import (
     racing_time_utc,
 )
 from app.models.users import AdminAuditLog, ApiServiceToken, User
+from app.services.editorial import media_url, store_revision
 from app.services.marketplace import make_slug, safe_http_url
 from app.services.racing_eligibility import lock_racing_event, racing_registration_block_reason
 
@@ -167,7 +168,7 @@ def _register_directory_crud(prefix: str, model_cls: type, kind: str):
             "tagline": payload.tagline.strip(),
             "description": payload.description.strip(),
             "products_services": payload.products_services.strip(),
-            "logo_url": safe_http_url(payload.logo_url) or payload.logo_url.strip(),
+            "logo_url": media_url(payload.logo_url),
             "website_url": safe_http_url(payload.website_url) or None,
             "instagram_url": safe_http_url(payload.instagram_url) or None,
             "youtube_url": safe_http_url(payload.youtube_url) or None,
@@ -212,28 +213,24 @@ def _register_directory_crud(prefix: str, model_cls: type, kind: str):
         obj = (await db.execute(select(model_cls).where(model_cls.id == item_id))).scalar_one_or_none()
         if obj is None:
             raise HTTPException(status_code=404, detail=f"{kind.title()} not found.")
-        allowed = {
-            "name",
-            "tagline",
-            "description",
-            "products_services",
-            "logo_url",
-            "website_url",
-            "instagram_url",
-            "youtube_url",
-            "discord_url",
-            "is_featured",
-            "is_published",
-            "sort_order",
-            "partner_category",
-            "collaborator_type",
-            "tier",
-            "campaign_title",
-            "campaign_description",
-        }
-        for k, v in payload.items():
-            if k in allowed and hasattr(obj, k):
-                setattr(obj, k, v)
+        current = _serialize_directory_entity(obj, kind)
+        store_revision(db, current_user, f"{prefix}-{item_id}", current)
+        category = {"partner": "partner_category", "collaborator": "collaborator_type", "sponsor": "tier"}[kind]
+        try:
+            validated = DirectoryEntityUpsertRequest.model_validate({
+                **current, "category_or_tier": payload.get(category, current[category]), **payload,
+            })
+        except ValidationError as exc:
+            raise HTTPException(422, exc.errors()[0]["msg"]) from exc
+        for k, v in validated.model_dump(exclude={"slug", "category_or_tier"}).items():
+            if k not in payload or not hasattr(obj, k):
+                continue
+            if k == "logo_url":
+                v = media_url(v)
+            elif k.endswith("_url") and v and not safe_http_url(v):
+                raise HTTPException(422, "External links must be valid HTTP or HTTPS URLs.")
+            setattr(obj, k, v)
+        setattr(obj, category, validated.category_or_tier)
         _audit(
             db,
             actor=current_user,
@@ -324,7 +321,8 @@ class RacingEventUpsertRequest(RacingEventScheduleRequest):
 
 
 class RaceResultCreateRequest(BaseModel):
-    driver_id: str
+    driver_id: str | None = None
+    entry_id: str | None = None
     position: int = Field(ge=1, le=500)
     laps_completed: int = Field(default=0, ge=0)
     points_awarded: int = Field(default=0, ge=0)
@@ -339,31 +337,6 @@ class RacingEventEntryOut(BaseModel):
     car_model: str | None
     team_name: str | None
     created_at: datetime
-
-
-def _racing_notification_link(event: RacingEvent) -> str:
-    return f"/drivers/portal?tab=events&event={event.id}"
-
-
-def _add_racing_notifications(
-    db: AsyncSession,
-    event: RacingEvent,
-    drivers: Iterable[str],
-    *,
-    title: str,
-    message: str,
-) -> None:
-    link = _racing_notification_link(event)
-    db.add_all(
-        DriverNotification(
-            driver_id=driver_id,
-            category="racing",
-            title=title,
-            message=message,
-            link_href=link,
-        )
-        for driver_id in drivers
-    )
 
 
 async def _lock_admin_race(db: AsyncSession, event_id: str) -> RacingEvent:
@@ -493,6 +466,10 @@ async def admin_update_racing_event(
     current_user: User = Depends(require_roles("owner", "admin", "steward")),
 ):
     evt = await _lock_admin_race(db, event_id)
+    before = {field: getattr(evt, field) for field in RacingEventUpsertRequest.model_fields}
+    for field in EVENT_TIMING_FIELDS:
+        before[field] = racing_time_utc(before[field])
+    store_revision(db, current_user, f"racing-{evt.id}", before)
     previous_status = evt.status
     updates = {
         field: value
@@ -502,16 +479,18 @@ async def admin_update_racing_event(
     if "eligibility" in updates and updates["eligibility"] not in get_args(RacingEventEligibility):
         raise HTTPException(status_code=422, detail="Choose a valid race eligibility rule.")
 
-    changed_timing_fields = updates.keys() & {"status", *EVENT_TIMING_FIELDS}
-    if changed_timing_fields:
-        timings = {field: racing_time_utc(getattr(evt, field)) for field in EVENT_TIMING_FIELDS}
-        try:
-            schedule = RacingEventScheduleRequest.model_validate({"status": evt.status, **timings, **updates})
-        except ValidationError as exc:
-            raise RequestValidationError(
-                [{**error, "loc": ("body", *error["loc"])} for error in exc.errors(include_context=False)]
-            ) from exc
-        updates.update(schedule.model_dump(include=changed_timing_fields))
+    try:
+        validated = RacingEventUpsertRequest.model_validate({**before, **updates})
+    except ValidationError as exc:
+        raise RequestValidationError(
+            [{**error, "loc": ("body", *error["loc"])} for error in exc.errors(include_context=False)]
+        ) from exc
+    updates = validated.model_dump(include=set(updates))
+    if "max_entries" in updates and updates["max_entries"] is not None:
+        occupied = await db.scalar(select(func.count()).select_from(EventEntry).where(
+            EventEntry.event_id == evt.id, EventEntry.status.in_(SEATED_ENTRY_STATUSES)))
+        if occupied > updates["max_entries"]:
+            raise HTTPException(409, "Capacity cannot be lower than the number of seated drivers.")
 
     changed_schedule = any(
         updates[field] != racing_time_utc(getattr(evt, field))
@@ -540,10 +519,11 @@ async def admin_update_racing_event(
             .where(EventEntry.event_id == evt.id, EventEntry.status.in_((*SEATED_ENTRY_STATUSES, "waitlist")))
             .distinct()
         )
-        _add_racing_notifications(
+        await race_notice(
             db,
             evt,
             entrants,
+            audience="cancelled" if cancelled else "changed",
             title="Race cancelled" if cancelled else "Race details updated",
             message=(
                 f"{evt.title} has been cancelled."
@@ -615,8 +595,8 @@ async def admin_confirm_racing_entry(
 
     previous_status = entry.status
     entry.status = "confirmed"
-    _add_racing_notifications(
-        db, event, [driver.id], title="Race entry confirmed",
+    await race_notice(
+        db, event, [driver.id], audience="confirmed", key=entry.id, title="Race entry confirmed",
         message=f"Your place in {event.title} is confirmed.",
     )
     _audit(
@@ -645,30 +625,8 @@ async def admin_send_racing_reminders(
     if starts_at is None or starts_at <= now or event.effective_status_at(now) not in {"upcoming", "registration_open"}:
         raise HTTPException(status_code=409, detail="Portal reminders require an upcoming race with a start time.")
 
-    # Event locking serializes retries. Keep one reminder per driver per race.
-    title = "Race reminder"
-    already_notified = select(DriverNotification.driver_id).where(
-        DriverNotification.category == "racing",
-        DriverNotification.title == title,
-        DriverNotification.link_href == _racing_notification_link(event),
-    )
-    drivers = (await db.scalars(
-        select(EventEntry.driver_id)
-        .where(
-            EventEntry.event_id == event.id,
-            EventEntry.status.in_(SEATED_ENTRY_STATUSES),
-            EventEntry.driver_id.not_in(already_notified),
-        )
-        .distinct()
-    )).all()
-    if drivers:
-        _add_racing_notifications(
-            db,
-            event,
-            drivers,
-            title=title,
-            message=f"{event.title} starts on {starts_at:%d %b %Y at %H:%M UTC}.",
-        )
+    notified_count = await remind_entrants(db, event)
+    if notified_count:
         _audit(
             db,
             actor=current_user,
@@ -676,10 +634,10 @@ async def admin_send_racing_reminders(
             resource_type="racing_event",
             resource_id=event.id,
             request=request,
-            metadata={"notified_count": len(drivers)},
+            metadata={"notified_count": notified_count},
         )
         await db.commit()
-    return {"notified_count": len(drivers)}
+    return {"notified_count": notified_count}
 
 
 @router.post("/racing/events/{event_id}/results", status_code=status.HTTP_201_CREATED)
@@ -690,12 +648,21 @@ async def admin_record_verified_race_result(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles("owner", "admin", "steward")),
 ):
-    evt = (await db.execute(select(RacingEvent).where(RacingEvent.id == event_id))).scalar_one_or_none()
-    if evt is None:
-        raise HTTPException(status_code=404, detail="Racing event not found.")
+    evt = await _lock_admin_race(db, event_id)
+    if evt.effective_status_at(datetime.now(timezone.utc)) != "completed":
+        raise HTTPException(409, "Publish results after completing the race.")
+    entry = await db.scalar(select(EventEntry).where(
+        EventEntry.event_id == event_id, EventEntry.status.in_(SEATED_ENTRY_STATUSES),
+        EventEntry.id == payload.entry_id if payload.entry_id else EventEntry.driver_id == payload.driver_id,
+    ))
+    if not entry or (payload.driver_id and entry.driver_id != payload.driver_id):
+        raise HTTPException(422, "Choose a seated participant from this race.")
+    if await db.scalar(select(RaceResult.id).where(RaceResult.event_id == event_id,
+                        (RaceResult.driver_id == entry.driver_id) | (RaceResult.position == payload.position))):
+        raise HTTPException(409, "A result already exists for that driver or finishing position.")
     res = RaceResult(
         event_id=evt.id,
-        driver_id=payload.driver_id,
+        driver_id=entry.driver_id,
         position=payload.position,
         laps_completed=payload.laps_completed,
         points_awarded=payload.points_awarded,
@@ -731,6 +698,19 @@ class NewsArticleCreateRequest(BaseModel):
     scheduled_publish_at: datetime | None = None
     is_featured: bool = False
 
+    @model_validator(mode="after")
+    def check_publication(self):
+        if len(self.title.strip()) < 3 or not self.category.strip():
+            raise ValueError("Provide a title and category.")
+        if self.status == "scheduled":
+            if not self.scheduled_publish_at or self.scheduled_publish_at.utcoffset() is None:
+                raise ValueError("Choose a publication time with a time zone.")
+            self.scheduled_publish_at = racing_time_utc(self.scheduled_publish_at)
+        else:
+            self.scheduled_publish_at = None
+        self.cover_image_url = media_url(self.cover_image_url)
+        return self
+
 
 @router.get("/news")
 async def admin_list_news(
@@ -752,7 +732,7 @@ async def admin_list_news(
             "status": n.status,
             "is_featured": n.is_featured,
             "published_at": n.published_at.isoformat() if n.published_at else None,
-            "scheduled_publish_at": n.scheduled_publish_at.isoformat() if n.scheduled_publish_at else None,
+            "scheduled_publish_at": racing_time_utc(n.scheduled_publish_at),
         }
         for n in rows
     ]
@@ -808,10 +788,16 @@ async def admin_update_news(
     art = (await db.execute(select(NewsArticle).where(NewsArticle.id == article_id))).scalar_one_or_none()
     if art is None:
         raise HTTPException(status_code=404, detail="News article not found.")
-    for k in ("title", "excerpt", "body_markdown", "category", "cover_image_url", "status", "is_featured"):
-        if k in payload:
-            setattr(art, k, payload[k])
-    if art.status == "published" and art.published_at is None:
+    before = {field: getattr(art, field) for field in NewsArticleCreateRequest.model_fields}
+    before["scheduled_publish_at"] = racing_time_utc(art.scheduled_publish_at)
+    try:
+        updates = NewsArticleCreateRequest.model_validate({**before, **payload})
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors()[0]["msg"]) from exc
+    store_revision(db, current_user, f"news-{art.id}", before)
+    for field, value in updates.model_dump(exclude={"slug"}).items():
+        setattr(art, field, value)
+    if art.status == "published" and before["status"] != "published":
         art.published_at = datetime.now(timezone.utc)
     _audit(
         db,
@@ -916,7 +902,7 @@ async def admin_list_media(
     _u: User = Depends(require_roles("owner", "admin", "editor")),
 ):
     rows = (
-        await db.execute(select(MediaAsset).order_by(MediaAsset.created_at.desc()).limit(100))
+        await db.execute(select(MediaAsset).where(MediaAsset.folder != "drivers").order_by(MediaAsset.created_at.desc()).limit(100))
     ).scalars().all()
     return [
         {
@@ -951,6 +937,8 @@ async def admin_upload_media(
         allow_video=True,
     )
     safe_folder = re.sub(r"[^a-z0-9_-]+", "", folder.lower())[:32] or "cms"
+    if safe_folder == "drivers":
+        raise HTTPException(status_code=422, detail="Reserved media folder.")
     settings = get_settings()
     target_dir = Path(settings.media_local_root) / safe_folder
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -960,6 +948,7 @@ async def admin_upload_media(
     public_url = f"/api/v1/public/media/{safe_folder}/{safe_name}"
     asset = MediaAsset(
         filename=safe_name,
+        payload=content if settings.media_storage_backend == "database" else None,
         original_filename=Path(file.filename or safe_name).name[:255],
         mime_type=(file.content_type or "application/octet-stream")[:100],
         byte_size=len(content),
@@ -1046,6 +1035,9 @@ async def admin_rollback_page_version(
             sec.sort_order = snap.get("sort_order", sec.sort_order)
             sec.is_visible = snap.get("is_visible", sec.is_visible)
             sec.content_json = snap.get("content_json", sec.content_json)
+            for field in ("style_json", "animation_json", "responsive_json"):
+                if field in snap:
+                    setattr(sec, field, snap[field])
 
     _audit(
         db,
@@ -1080,7 +1072,7 @@ class StaffUpdateRequest(BaseModel):
 @router.get("/staff")
 async def admin_list_staff(
     db: AsyncSession = Depends(get_db),
-    _u: User = Depends(require_roles("owner", "admin")),
+    _u: User = Depends(require_roles("owner")),
 ):
     rows = (
         await db.execute(
@@ -1149,16 +1141,16 @@ async def admin_update_staff(
     payload: StaffUpdateRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles("owner", "admin")),
+    current_user: User = Depends(require_roles("owner")),
 ):
     """Strictly protects Owner accounts: NO admin can ever demote, alter, or deactivate an Owner."""
     target = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if target is None:
         raise HTTPException(status_code=404, detail="Staff user not found.")
-    if target.role == "owner":
+    if target.role not in ("admin", "editor", "steward"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Owner accounts are permanently protected and cannot be demoted or locked out.",
+            detail="Only existing staff accounts can be edited here. Owners are protected.",
         )
     if payload.role is not None:
         target.role = payload.role
@@ -1166,6 +1158,7 @@ async def admin_update_staff(
         target.permissions_json = [p for p in payload.permissions if p in ALL_STAFF_PERMISSIONS]
     if payload.is_active is not None:
         target.is_active = payload.is_active
+    target.session_version += 1
     _audit(
         db,
         actor=current_user,
@@ -1185,7 +1178,7 @@ async def admin_update_staff(
 @router.get("/system/health")
 async def admin_system_health_and_integrations(
     db: AsyncSession = Depends(get_db),
-    _u: User = Depends(require_roles("owner", "admin")),
+    _u: User = Depends(require_roles("owner")),
 ):
     settings = get_settings()
     tokens = (
@@ -1311,6 +1304,7 @@ async def admin_upload_homepage_banner(
     public_url = f"/api/v1/public/media/banners/{safe_name}"
     asset = MediaAsset(
         filename=safe_name,
+        payload=content if settings.media_storage_backend == "database" else None,
         original_filename=Path(file.filename or safe_name).name[:255],
         mime_type=mime[:100],
         byte_size=len(content),

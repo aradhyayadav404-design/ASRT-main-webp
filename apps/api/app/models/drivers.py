@@ -58,6 +58,7 @@ class DriverProfile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     # Verified Steam Identity & Official Public Profile Import (never fabricated)
     steam_id_64: Mapped[Optional[str]] = mapped_column(String(32), unique=True, nullable=True, index=True)
+    steam_reconnect_hash: Mapped[Optional[str]] = mapped_column(String(64), unique=True, nullable=True, index=True)
     steam_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     steam_profile_url: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     steam_display_name: Mapped[str] = mapped_column(String(120), default="", nullable=False)
@@ -74,10 +75,13 @@ class DriverProfile(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     discord_avatar_url: Mapped[str] = mapped_column(String(512), default="", nullable=False)
     discord_linked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     discord_server_member_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    discord_membership_issue: Mapped[str] = mapped_column(String(32), default="", nullable=False)
     discord_server_verified_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     discord_notify_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    share_discord_with_members: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    share_steam_with_members: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     # Media — original photograph preserved; approved AI portrait shown only after explicit consent
     avatar_media_id: Mapped[Optional[str]] = mapped_column(

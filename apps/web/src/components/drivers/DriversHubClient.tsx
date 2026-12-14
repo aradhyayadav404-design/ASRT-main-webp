@@ -64,7 +64,10 @@ export function DriversHubClient() {
   const [loadingDrivers, setLoadingDrivers] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [simFilter, setSimFilter] = useState(initialSim);
-  const [verifiedOnly, setVerifiedOnly] = useState(true);
+  const [simShepherdsOnly, setSimShepherdsOnly] = useState(false);
+  const [page, setPage] = useState(0);
+  const [hasNext, setHasNext] = useState(false);
+  const [directoryError, setDirectoryError] = useState(false);
   const [verifyBusy, setVerifyBusy] = useState(false);
   const [verifyFeedback, setVerifyFeedback] = useState<string | null>(null);
 
@@ -77,7 +80,8 @@ export function DriversHubClient() {
 
   const realAccessState = session?.access_state || (session?.authenticated ? "steam_only" : "guest");
   const accessState = isSimulatingPreview ? effectiveAccessState : realAccessState;
-  const isVerifiedMember = accessState === "verified_member";
+  const canViewDirectory = (realAccessState === "verified_member" || !!session?.can_preview_directory)
+    && (!isSimulatingPreview || accessState === "verified_member");
   const discordInviteUrl = session?.discord_invite_url?.trim() || "";
   const hasDiscordInvite = /^https:\/\/(discord\.gg|discord\.com\/invite|discordapp\.com\/invite)\//i.test(
     discordInviteUrl
@@ -89,45 +93,104 @@ export function DriversHubClient() {
   }, [searchParams]);
 
   useEffect(() => {
-    driverApi
-      .getSession()
-      .then((s) => {
-        setSession(s);
-        if (s.access_state === "verified_member") {
-          driverApi.getSimulatorDirectories().then(setDirectories).catch(() => null);
+    let active = true;
+    let generation = 0;
+    let expiryTimer: number | undefined;
+    const clearDirectory = () => {
+      generation++;
+      window.clearTimeout(expiryTimer);
+      setSession(null);
+      setDirectories(null);
+      setDrivers([]);
+    };
+    const refresh = async () => {
+      if (document.visibilityState !== "visible") return;
+      const request = ++generation;
+      try {
+        const current = await driverApi.getSession();
+        if (!active || request !== generation) return;
+        window.clearTimeout(expiryTimer);
+        if (current.access_state === "verified_member" && current.membership_expires_at) {
+          const delay = Date.parse(current.membership_expires_at) - Date.now();
+          if (!(delay > 0)) {
+            clearDirectory();
+            return;
+          }
+          expiryTimer = window.setTimeout(() => {
+            clearDirectory();
+            void refresh();
+          }, delay);
+        }
+        setSession(current);
+        if (current.access_state === "verified_member" || current.can_preview_directory) {
+          const counts = await driverApi.getSimulatorDirectories();
+          if (active && request === generation) setDirectories(counts);
         } else {
           setDirectories(null);
         }
-      })
-      .catch(() =>
-        setSession({ authenticated: false, access_state: "guest", user: null, driver: null })
-      );
+      } catch {
+        if (!active || request !== generation) return;
+        setDirectories(null);
+        setSession({ authenticated: false, access_state: "guest", user: null, driver: null });
+      }
+    };
+    void refresh();
     driverApi.getCapabilities().then(setCaps).catch(() => null);
+    const interval = window.setInterval(refresh, 30_000);
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("pagehide", clearDirectory);
+    window.addEventListener("pageshow", refresh);
+    return () => {
+      active = false;
+      window.clearTimeout(expiryTimer);
+      window.clearInterval(interval);
+      window.removeEventListener("pagehide", clearDirectory);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("pageshow", refresh);
+    };
   }, []);
 
   useEffect(() => {
-    if (!isVerifiedMember) {
+    setPage(0);
+  }, [searchQuery, simFilter, simShepherdsOnly]);
+
+  useEffect(() => {
+    if (!canViewDirectory) {
       setDrivers([]);
       setLoadingDrivers(false);
       return;
     }
     let active = true;
-    setLoadingDrivers(true);
-    driverApi
-      .listPublicDrivers(searchQuery.trim() || undefined, simFilter, verifiedOnly)
-      .then((list) => {
-        if (active) setDrivers(list);
-      })
-      .catch(() => {
-        if (active) setDrivers([]);
-      })
-      .finally(() => {
+    const load = async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const rows = await driverApi.listPublicDrivers(searchQuery.trim() || undefined, simFilter, simShepherdsOnly, page * 24);
+        if (!active) return;
+        setDrivers(rows.slice(0, 24));
+        setHasNext(rows.length > 24);
+        setDirectoryError(false);
+      } catch {
+        if (!active) return;
+        setDrivers([]);
+        setHasNext(false);
+        setDirectoryError(true);
+      } finally {
         if (active) setLoadingDrivers(false);
-      });
+      }
+    };
+    setLoadingDrivers(true);
+    const debounce = window.setTimeout(load, 200);
+    const interval = window.setInterval(load, 30_000);
+    document.addEventListener("visibilitychange", load);
+    window.addEventListener("pageshow", load);
     return () => {
       active = false;
+      window.clearTimeout(debounce);
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", load);
+      window.removeEventListener("pageshow", load);
     };
-  }, [searchQuery, simFilter, verifiedOnly, isVerifiedMember]);
+  }, [searchQuery, simFilter, simShepherdsOnly, page, canViewDirectory, realAccessState, session?.user?.id]);
 
   async function handleLogout() {
     await driverApi.logout();
@@ -301,15 +364,15 @@ export function DriversHubClient() {
                         href="/drivers/portal"
                         className="asrt-panel-chamfer inline-flex items-center justify-center gap-2 bg-asrt-accent px-5 py-3.5 font-mono text-xs font-semibold uppercase tracking-[0.16em] text-white hover:bg-asrt-accentHover"
                       >
-                        <span>Open Driver Portal &amp; Friends</span>
+                        <span>Open Driver Portal</span>
                         <ArrowRight className="h-4 w-4" />
                       </Link>
-                      {session.driver.is_public && (
+                      {session.driver.slug && (
                         <Link
                           href={`/drivers/${session.driver.slug}`}
                           className="inline-flex items-center justify-center gap-2 border border-white/15 bg-white/[0.03] px-5 py-2.5 font-mono text-xs uppercase tracking-[0.14em] text-white hover:border-white/35"
                         >
-                          <span>View My Public Profile</span>
+                          <span>View My Profile</span>
                         </Link>
                       )}
                       {session.driver.onboarding_status !== "completed" && (
@@ -326,7 +389,7 @@ export function DriversHubClient() {
                         className="inline-flex items-center justify-center gap-2 border border-white/10 py-2.5 font-mono text-xs uppercase tracking-wider text-asrt-muted hover:text-white"
                       >
                         <LogOut className="h-3.5 w-3.5" />
-                        <span>Sign Out</span>
+                        <span>Sign out on all devices</span>
                       </button>
                     </div>
                   </div>
@@ -359,7 +422,7 @@ export function DriversHubClient() {
                         </p>
                         <p>
                           Steam OpenID 2.0:{" "}
-                          <strong className="text-emerald-400">Active (Server-Side)</strong>
+                          <strong>{caps.steam_openid_configured ? "Configured" : "Unavailable"}</strong>
                         </p>
                         <p>
                           Steam Library Sync:{" "}
@@ -369,8 +432,8 @@ export function DriversHubClient() {
                             }
                           >
                             {caps.steam_web_api_configured
-                              ? "Configured (Public Game Sync Ready)"
-                              : "Add free STEAM_WEB_API_KEY in .env to enable"}
+                              ? "Configured · Public game details required"
+                              : "Currently unavailable"}
                           </strong>
                         </p>
                       </div>
@@ -440,7 +503,7 @@ export function DriversHubClient() {
       </section>
 
       {/* Three-State Access Gate: Simulator Directories & Member Driver Discovery */}
-      {!isVerifiedMember ? (
+      {!canViewDirectory ? (
         <section id="membership-access" className="scroll-mt-24 py-16 lg:py-20">
           <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
             <div className="asrt-panel asrt-panel-chamfer border-asrt-accent/35 p-8 lg:p-10">
@@ -462,14 +525,14 @@ export function DriversHubClient() {
               <p className="mt-3 text-sm leading-relaxed text-asrt-muted sm:text-base">
                 {accessState === "steam_only"
                   ? "Your Steam account is signed in and your Driver Portal is ready, but access to the ACC, Le Mans Ultimate, iRacing, Assetto Corsa, and No Hesi driver directories requires verified membership in the official ASRT Discord server. Steam login or Discord OAuth account linking alone does not grant directory access."
-                  : "To protect driver privacy and keep the community authentic, the five simulator directories (ACC, LMU, iRacing, Assetto Corsa, and No Hesi) and member driver profiles are accessible exclusively to Steam-authenticated drivers with verified ASRT Discord server membership."}
+                  : "Sign in with Steam and verify membership in ASRT Discord to browse the four simulator directories, including No Hesi under Assetto Corsa."}
               </p>
 
               {accessState === "steam_only" && session?.driver && (
                 <div className="mt-5 grid gap-3 border border-white/10 bg-black/40 p-4 text-xs sm:grid-cols-3">
                   <div>
                     <p className="font-mono text-[10px] uppercase text-asrt-muted">Steam Sign-In</p>
-                    <p className="mt-1 font-semibold text-emerald-400">Verified</p>
+                    <p className="mt-1 font-semibold text-white">{session.driver.steam_verified ? "Verified" : "Unverified"}</p>
                   </div>
                   <div>
                     <p className="font-mono text-[10px] uppercase text-asrt-muted">
@@ -521,7 +584,12 @@ export function DriversHubClient() {
                   </span>
                 )}
 
-                {accessState === "steam_only" && !isSimulatingPreview && (
+                {accessState === "steam_only" && !session?.driver?.discord_linked && (
+                  <Link href="/drivers/portal?tab=accounts" className="border border-indigo-400/60 bg-indigo-500/20 px-5 py-3 text-sm text-white">
+                    Connect Discord
+                  </Link>
+                )}
+                {accessState === "steam_only" && !isSimulatingPreview && session?.driver?.discord_linked && (
                   <button
                     type="button"
                     disabled={verifyBusy}
@@ -585,7 +653,7 @@ export function DriversHubClient() {
               <div className="flex items-center justify-between">
                 <Gamepad2 className="h-4 w-4 text-asrt-accent" />
                 <span className="font-display text-2xl font-extrabold text-white">
-                  {directories?.total_public_drivers ?? 0}
+                  {directories?.total_public_drivers ?? "—"}
                 </span>
               </div>
               <div className="mt-3">
@@ -653,27 +721,24 @@ export function DriversHubClient() {
                 {activeDirMeta ? `${activeDirMeta.name} Drivers` : "Published ASRT Drivers"}
               </h2>
               <p className="mt-1 font-mono text-xs text-asrt-muted">
-                Click any driver card to inspect full per-simulator stats, Discord handle, or send
-                a friend request.
+                Open a profile to see shared stats or send a friend request.
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              {simFilter !== "all" && (
-                <label className="inline-flex cursor-pointer items-center gap-2 border border-white/10 bg-asrt-surface px-3 py-2 font-mono text-[11px] text-asrt-muted">
+              <label className="inline-flex cursor-pointer items-center gap-2 border border-white/10 bg-asrt-surface px-3 py-2 font-mono text-[11px] text-asrt-muted">
                   <input
                     type="checkbox"
-                    checked={verifiedOnly}
-                    onChange={(e) => setVerifiedOnly(e.target.checked)}
+                    checked={simShepherdsOnly}
+                    onChange={(e) => setSimShepherdsOnly(e.target.checked)}
                     className="accent-asrt-accent"
                   />
-                  <span>Verified / Detected Only</span>
+                  <span>Sim Shepherds only</span>
                 </label>
-              )}
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-asrt-muted" />
                 <input
-                  type="search"
+                  type="search" maxLength={80}
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search racing name..."
@@ -688,13 +753,14 @@ export function DriversHubClient() {
             <p className="mt-10 font-mono text-xs uppercase tracking-widest text-asrt-muted">
               Loading published driver profiles...
             </p>
+          ) : directoryError ? (
+            <p role="alert" className="mt-8 text-sm text-amber-300">Driver search is unavailable. Check your membership and try again.</p>
           ) : drivers.length > 0 ? (
             <div className="mt-8 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
               {drivers.map((driver) => (
-                <Link
+                <article
                   key={driver.id}
-                  href={`/drivers/${driver.slug}`}
-                  className="asrt-panel asrt-panel-chamfer group flex flex-col justify-between p-6 transition-colors hover:border-asrt-accent/60"
+                  className="asrt-panel asrt-panel-chamfer group flex min-w-0 flex-col justify-between p-6 [overflow-wrap:anywhere] transition-colors hover:border-asrt-accent/60"
                 >
                   <div>
                     <div className="flex items-start justify-between gap-3">
@@ -717,7 +783,7 @@ export function DriversHubClient() {
                             {driver.is_sim_shepherd ? " · SIM SHEPHERDS" : ""}
                           </span>
                           <h3 className="font-display text-2xl font-bold uppercase text-white group-hover:text-asrt-accent">
-                            {driver.racing_name}
+                            <Link href={`/drivers/${driver.slug}`}>{driver.racing_name}</Link>
                           </h3>
                         </div>
                       </div>
@@ -779,11 +845,11 @@ export function DriversHubClient() {
                     />
                   </div>
 
-                  <div className="mt-5 flex items-center justify-between border-t border-white/[0.06] pt-3 font-mono text-[11px] uppercase tracking-wider text-asrt-muted group-hover:text-white">
+                  <Link href={`/drivers/${driver.slug}`} className="mt-5 flex items-center justify-between border-t border-white/[0.06] pt-3 font-mono text-[11px] uppercase tracking-wider text-asrt-muted group-hover:text-white">
                     <span>Open Driver Profile</span>
                     <ArrowRight className="h-3.5 w-3.5 text-asrt-accent" />
-                  </div>
-                </Link>
+                  </Link>
+                </article>
               ))}
             </div>
           ) : (
@@ -797,6 +863,15 @@ export function DriversHubClient() {
                 visibility (plus verified simulator ownership for simulator directories).
               </p>
             </div>
+          )}
+          {(page > 0 || hasNext) && (
+            <nav aria-label="Driver directory pages" className="mt-6 flex items-center justify-center gap-4">
+              <button type="button" disabled={page === 0 || loadingDrivers} onClick={() => setPage(page - 1)}
+                className="border border-white/20 px-4 py-2 text-sm disabled:opacity-40">Previous</button>
+              <span className="text-sm text-asrt-muted">Page {page + 1}</span>
+              <button type="button" disabled={!hasNext || loadingDrivers} onClick={() => setPage(page + 1)}
+                className="border border-white/20 px-4 py-2 text-sm disabled:opacity-40">Next</button>
+            </nav>
           )}
         </div>
       </section>

@@ -18,35 +18,22 @@ import {
 
 import { DiscordIntegrationPanel } from "@/components/admin/DiscordIntegrationPanel";
 import { RacingEventsManager } from "@/components/admin/RacingEventsManager";
-import { adminApi } from "@/lib/admin-api";
+import { DirectoryEditor } from "./DirectoryEditor";
+import { NewsEditor } from "./NewsEditor";
+import { adminApi, adminRequest } from "@/lib/admin-api";
 import { resolveApiMediaUrl } from "@/lib/driver-api";
 
 export function AdminExtendedModules({
   section,
+  owner,
+  permissions,
   onNotify,
 }: {
+  owner: boolean;
+  permissions: string[];
   section: "directories" | "racing_news" | "email" | "media_enquiries" | "staff_system";
   onNotify: (type: "ok" | "err", text: string) => void;
 }) {
-  // Directories state
-  const [dirKind, setDirKind] = useState<"partners" | "collaborators" | "sponsors">("partners");
-  const [dirItems, setDirItems] = useState<Record<string, unknown>[]>([]);
-  const [dirName, setDirName] = useState("");
-  const [dirTagline, setDirTagline] = useState("");
-  const [dirDescription, setDirDescription] = useState("");
-  const [dirUrl, setDirUrl] = useState("");
-  const [dirInstagram, setDirInstagram] = useState("");
-  const [dirYoutube, setDirYoutube] = useState("");
-  const [dirTier, setDirTier] = useState("");
-  const [dirSortOrder, setDirSortOrder] = useState("0");
-  const [dirUploadingId, setDirUploadingId] = useState<string | null>(null);
-
-  // Newsroom state
-  const [newsList, setNewsList] = useState<Record<string, unknown>[]>([]);
-  const [newsTitle, setNewsTitle] = useState("");
-  const [newsCategory, setNewsCategory] = useState("ASRT Announcements");
-  const [newsBody, setNewsBody] = useState("");
-
   // Email state
   const [emailNote, setEmailNote] = useState("");
   const [senders, setSenders] = useState<
@@ -89,6 +76,17 @@ export function AdminExtendedModules({
   const [campAudience, setCampAudience] = useState("community_verified");
   const [campSubject, setCampSubject] = useState("");
   const [campBody, setCampBody] = useState("");
+  const [sendAt, setSendAt] = useState("");
+  const [preview, setPreview] = useState<{ id: string; body_text: string; body_html: string } | null>(null);
+  const [emailBusy, setEmailBusy] = useState(false);
+
+  async function emailAction(action: () => Promise<void>) {
+    if (emailBusy) return;
+    setEmailBusy(true);
+    try { await action(); }
+    catch (e) { onNotify("err", e instanceof Error ? e.message : "Email operation failed."); }
+    finally { setEmailBusy(false); }
+  }
 
   // Media, Enquiries & CMS versions
   const [enquiries, setEnquiries] = useState<Record<string, unknown>[]>([]);
@@ -113,11 +111,7 @@ export function AdminExtendedModules({
 
   const loadSection = useCallback(async () => {
     try {
-      if (section === "directories") {
-        setDirItems(await adminApi.listDirectory(dirKind));
-      } else if (section === "racing_news") {
-        setNewsList(await adminApi.listNews());
-      } else if (section === "email") {
+      if (section === "email") {
         const [snd, subs, camps] = await Promise.all([
           adminApi.listEmailSenders(),
           adminApi.listEmailSubscribers(),
@@ -139,9 +133,9 @@ export function AdminExtendedModules({
         setCampaigns(camps);
       } else if (section === "media_enquiries") {
         const [enq, med, vers] = await Promise.all([
-          adminApi.listEnquiries(),
-          adminApi.listMedia(),
-          adminApi.listPageVersions("home"),
+          owner || permissions.includes("enquiries:manage") ? adminApi.listEnquiries() : [],
+          owner || permissions.includes("media:manage") ? adminApi.listMedia() : [],
+          owner || permissions.includes("cms:edit") ? adminApi.listPageVersions("home") : [],
         ]);
         setEnquiries(enq);
         setMediaItems(med);
@@ -155,421 +149,21 @@ export function AdminExtendedModules({
     } catch (err) {
       onNotify("err", err instanceof Error ? err.message : "Failed to load admin module.");
     }
-  }, [section, dirKind, editSenderKey, onNotify]);
+  }, [section, editSenderKey, onNotify]);
 
   useEffect(() => {
     loadSection();
   }, [loadSection]);
 
   // -------------------------------------------------------------------------
-  // 1. PARTNERS, COLLABORATORS & SPONSORS (Full Brand Identity & Logo Manager)
-  // -------------------------------------------------------------------------
-  if (section === "directories") {
-    return (
-      <div className="space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="font-display text-2xl font-bold uppercase text-white">
-              Partners, Collaborators &amp; Sponsors
-            </h2>
-            <p className="mt-1 text-xs text-asrt-muted">
-              Upload official brand logos, manage descriptions &amp; social links, control display
-              order, and publish only approved organisations. New entries start safely as Draft.
-            </p>
-          </div>
-          <div className="flex gap-2">
-            {(["partners", "collaborators", "sponsors"] as const).map((k) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setDirKind(k)}
-                className={`border px-3.5 py-1.5 font-mono text-xs uppercase transition-colors ${
-                  dirKind === k
-                    ? "border-asrt-gold/70 bg-asrt-gold/15 text-white"
-                    : "border-white/15 text-asrt-muted hover:text-white"
-                }`}
-              >
-                {k}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            try {
-              await adminApi.createDirectory(dirKind, {
-                name: dirName.trim(),
-                tagline: dirTagline.trim(),
-                description: dirDescription.trim(),
-                website_url: dirUrl.trim() || null,
-                instagram_url: dirInstagram.trim() || null,
-                youtube_url: dirYoutube.trim() || null,
-                category_or_tier: dirTier.trim(),
-                sort_order: Number(dirSortOrder) || 0,
-                is_published: false,
-                is_featured: false,
-              });
-              setDirName("");
-              setDirTagline("");
-              setDirDescription("");
-              setDirUrl("");
-              setDirInstagram("");
-              setDirYoutube("");
-              setDirTier("");
-              setDirSortOrder("0");
-              await loadSection();
-              onNotify(
-                "ok",
-                `Created Draft in ${dirKind}. Upload its official logo and click Publish when approved.`
-              );
-            } catch (err) {
-              onNotify("err", err instanceof Error ? err.message : "Create failed.");
-            }
-          }}
-          className="grid gap-3 border border-white/10 bg-black/40 p-5 sm:grid-cols-12"
-        >
-          <input
-            type="text"
-            required
-            value={dirName}
-            onChange={(e) => setDirName(e.target.value)}
-            placeholder={`Organisation name (${dirKind.slice(0, -1)})`}
-            className="asrt-input text-xs sm:col-span-4"
-          />
-          <input
-            type="text"
-            value={dirTier}
-            onChange={(e) => setDirTier(e.target.value)}
-            placeholder="Category / Tier (e.g. Hardware Partner)"
-            className="asrt-input text-xs sm:col-span-4"
-          />
-          <input
-            type="url"
-            value={dirUrl}
-            onChange={(e) => setDirUrl(e.target.value)}
-            placeholder="https://official-website.com"
-            className="asrt-input text-xs sm:col-span-4"
-          />
-          <input
-            type="text"
-            value={dirTagline}
-            onChange={(e) => setDirTagline(e.target.value)}
-            placeholder="Short tagline"
-            className="asrt-input text-xs sm:col-span-5"
-          />
-          <input
-            type="url"
-            value={dirInstagram}
-            onChange={(e) => setDirInstagram(e.target.value)}
-            placeholder="Instagram URL (optional)"
-            className="asrt-input text-xs sm:col-span-3"
-          />
-          <input
-            type="url"
-            value={dirYoutube}
-            onChange={(e) => setDirYoutube(e.target.value)}
-            placeholder="YouTube URL (optional)"
-            className="asrt-input text-xs sm:col-span-3"
-          />
-          <input
-            type="number"
-            value={dirSortOrder}
-            onChange={(e) => setDirSortOrder(e.target.value)}
-            placeholder="Order"
-            title="Display order"
-            className="asrt-input text-xs sm:col-span-1"
-          />
-          <textarea
-            rows={2}
-            value={dirDescription}
-            onChange={(e) => setDirDescription(e.target.value)}
-            placeholder="Full approved brand / partnership description..."
-            className="asrt-input text-xs sm:col-span-10"
-          />
-          <button
-            type="submit"
-            className="inline-flex items-center justify-center gap-1.5 bg-asrt-accent px-4 py-2 font-mono text-xs font-semibold uppercase text-white transition-colors hover:bg-asrt-accentHover sm:col-span-2"
-          >
-            <Plus className="h-3.5 w-3.5" /> Add Draft
-          </button>
-        </form>
-
-        <div className="space-y-3 text-xs">
-          {dirItems.map((item) => {
-            const id = String(item.id);
-            const slug = String(item.slug || "");
-            const pub = Boolean(item.is_published);
-            const featured = Boolean(item.is_featured);
-            const logoUrl = String(item.logo_url || "");
-            const sortOrder = Number(item.sort_order || 0);
-            return (
-              <div
-                key={id}
-                className="flex flex-wrap items-center justify-between gap-4 border border-white/10 bg-black/45 p-4"
-              >
-                <div className="flex items-center gap-4">
-                  <div className="flex h-14 w-24 shrink-0 items-center justify-center border border-white/10 bg-[#0A0C10] p-2">
-                    {logoUrl ? (
-                      <img
-                        src={resolveApiMediaUrl(logoUrl)}
-                        alt={`${String(item.name)} logo`}
-                        className="max-h-10 max-w-full object-contain"
-                      />
-                    ) : (
-                      <ImageIcon className="h-5 w-5 text-white/25" />
-                    )}
-                  </div>
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <p className="font-display text-lg font-bold uppercase text-white">
-                        {String(item.name)}
-                      </p>
-                      <span
-                        className={`border px-2 py-0.5 font-mono text-[9px] uppercase ${
-                          pub
-                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                            : "border-white/15 text-asrt-muted"
-                        }`}
-                      >
-                        {pub ? "Published" : "Draft"}
-                      </span>
-                      {featured && (
-                        <span className="border border-asrt-gold/40 bg-asrt-gold/10 px-2 py-0.5 font-mono text-[9px] uppercase text-asrt-goldLight">
-                          Featured
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-0.5 font-mono text-[10px] text-asrt-muted">
-                      /{dirKind}/{slug} · Order #{sortOrder}
-                      {item.tagline ? ` · ${String(item.tagline)}` : ""}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 border border-asrt-gold/45 bg-asrt-gold/10 px-3 py-1.5 font-mono text-[10px] uppercase text-asrt-goldLight transition-colors hover:bg-asrt-gold/20">
-                    <Upload className="h-3 w-3" />
-                    <span>{dirUploadingId === id ? "Uploading..." : logoUrl ? "Replace Logo" : "Upload Logo"}</span>
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      disabled={dirUploadingId === id}
-                      onChange={async (e) => {
-                        const file = e.target.files?.[0];
-                        e.target.value = "";
-                        if (!file) return;
-                        setDirUploadingId(id);
-                        try {
-                          const uploaded = await adminApi.uploadMedia(
-                            file,
-                            "cms",
-                            `${String(item.name)} official logo`
-                          );
-                          await adminApi.updateDirectory(dirKind, id, {
-                            logo_url: uploaded.public_url,
-                          });
-                          await loadSection();
-                          onNotify("ok", `Uploaded logo for ${String(item.name)}.`);
-                        } catch (err) {
-                          onNotify(
-                            "err",
-                            err instanceof Error ? err.message : "Logo upload failed."
-                          );
-                        } finally {
-                          setDirUploadingId(null);
-                        }
-                      }}
-                      className="sr-only"
-                      aria-label={`Upload logo for ${String(item.name)}`}
-                    />
-                  </label>
-
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await adminApi.updateDirectory(dirKind, id, { is_featured: !featured });
-                      await loadSection();
-                      onNotify("ok", featured ? "Removed from featured." : "Marked as featured.");
-                    }}
-                    title="Toggle featured"
-                    className={`inline-flex items-center gap-1 border px-2.5 py-1.5 font-mono text-[10px] uppercase ${
-                      featured
-                        ? "border-asrt-gold/50 text-asrt-goldLight"
-                        : "border-white/15 text-asrt-muted hover:text-white"
-                    }`}
-                  >
-                    <Star className="h-3 w-3" />
-                    <span>Featured</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await adminApi.updateDirectory(dirKind, id, { is_published: !pub });
-                      await loadSection();
-                      onNotify("ok", pub ? "Unpublished entry." : "Published entry live.");
-                    }}
-                    className="border border-white/15 px-3 py-1.5 font-mono text-[10px] uppercase text-white hover:border-asrt-gold/50"
-                  >
-                    {pub ? "Unpublish" : "Publish"}
-                  </button>
-
-                  {pub && (
-                    <a
-                      href={`/${dirKind}/${slug}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title="Preview public profile"
-                      className="inline-flex items-center gap-1 border border-white/15 px-2.5 py-1.5 font-mono text-[10px] uppercase text-asrt-muted hover:text-white"
-                    >
-                      <span>View</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!window.confirm(`Delete ${String(item.name)} permanently?`)) return;
-                      await adminApi.deleteDirectory(dirKind, id);
-                      await loadSection();
-                      onNotify("ok", "Deleted entry.");
-                    }}
-                    className="border border-red-500/40 p-1.5 text-red-300 hover:bg-red-500/10"
-                    title="Delete"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-          {dirItems.length === 0 && (
-            <p className="border border-dashed border-white/10 p-6 text-center text-asrt-muted">
-              No entries in {dirKind} yet. Add a draft above and upload its official logo before
-              publishing.
-            </p>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  // -------------------------------------------------------------------------
-  // 2. RACING EVENTS & NEWSROOM
-  // -------------------------------------------------------------------------
+  if (section === "directories") return <DirectoryEditor owner={owner} onNotify={onNotify} />;
   if (section === "racing_news") {
-    return (
-      <div className="space-y-8">
-        <RacingEventsManager onNotify={onNotify} />
-
-        {/* Newsroom */}
-        <div className="space-y-4 border-t border-white/10 pt-6">
-          <h2 className="font-display text-2xl font-bold uppercase text-white">
-            Newsroom &amp; Announcements ({newsList.length})
-          </h2>
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              try {
-                await adminApi.createNews({
-                  title: newsTitle.trim(),
-                  category: newsCategory,
-                  excerpt: newsBody.trim().slice(0, 200),
-                  body_markdown: newsBody.trim(),
-                  status: "published",
-                  is_featured: true,
-                });
-                setNewsTitle("");
-                setNewsBody("");
-                await loadSection();
-                onNotify("ok", "News article published.");
-              } catch (err) {
-                onNotify("err", err instanceof Error ? err.message : "Failed.");
-              }
-            }}
-            className="space-y-3 border border-white/10 bg-black/40 p-4"
-          >
-            <div className="grid gap-3 sm:grid-cols-3">
-              <input
-                type="text"
-                required
-                value={newsTitle}
-                onChange={(e) => setNewsTitle(e.target.value)}
-                placeholder="Article Headline"
-                className="border border-white/15 bg-black/50 px-3 py-2 text-xs text-white sm:col-span-2"
-              />
-              <input
-                type="text"
-                value={newsCategory}
-                onChange={(e) => setNewsCategory(e.target.value)}
-                placeholder="Category"
-                className="border border-white/15 bg-black/50 px-3 py-2 text-xs text-white"
-              />
-            </div>
-            <textarea
-              rows={3}
-              required
-              value={newsBody}
-              onChange={(e) => setNewsBody(e.target.value)}
-              placeholder="Write official ASRT announcement body..."
-              className="w-full border border-white/15 bg-black/50 p-3 text-xs text-white"
-            />
-            <button
-              type="submit"
-              className="bg-asrt-accent px-4 py-2 font-mono text-xs font-semibold uppercase text-white"
-            >
-              Publish Article
-            </button>
-          </form>
-
-          <div className="space-y-2 text-xs">
-            {newsList.map((n) => (
-              <div
-                key={String(n.id)}
-                className="flex flex-wrap items-center justify-between gap-2 border border-white/10 bg-black/40 p-3"
-              >
-                <span className="font-semibold text-white">
-                  {String(n.title)} ·{" "}
-                  <span className="font-mono text-asrt-accent">{String(n.status)}</span>
-                </span>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const next = n.status === "published" ? "draft" : "published";
-                      await adminApi.updateNews(String(n.id), { status: next });
-                      await loadSection();
-                      onNotify("ok", `Article set to ${next}.`);
-                    }}
-                    className="border border-white/15 px-2 py-1 font-mono text-[10px] uppercase text-white"
-                  >
-                    {n.status === "published" ? "Unpublish" : "Publish"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!window.confirm("Delete this news article?")) return;
-                      await adminApi.deleteNews(String(n.id));
-                      await loadSection();
-                      onNotify("ok", "Deleted article.");
-                    }}
-                    className="border border-red-500/40 p-1 text-red-300"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-    );
+    return <div className="space-y-8">
+      {(owner || permissions.includes("racing:manage")) && <RacingEventsManager owner={owner} onNotify={onNotify} />}
+      {(owner || permissions.includes("news:manage")) && <NewsEditor owner={owner} onNotify={onNotify} />}
+    </div>;
   }
 
-  // -------------------------------------------------------------------------
   // 3. DUAL-SENDER EMAIL SYSTEM (ASRT.co Pit Shop & ASRT / Discord & Events)
   // -------------------------------------------------------------------------
   if (section === "email") {
@@ -614,7 +208,8 @@ export function AdminExtendedModules({
               )}
               <button
                 type="button"
-                onClick={() => setEditSenderKey(s.sender_key)}
+                disabled={emailBusy}
+                onClick={() => { setSSmtpPass(""); setEditSenderKey(s.sender_key); }}
                 className="mt-3 border border-white/20 px-3 py-1 font-mono text-[10px] uppercase text-white hover:border-asrt-accent"
               >
                 Configure This Sender
@@ -684,7 +279,8 @@ export function AdminExtendedModules({
             </label>
             <button
               type="button"
-              onClick={async () => {
+              disabled={emailBusy}
+              onClick={() => void emailAction(async () => {
                 await adminApi.updateEmailSender(editSenderKey, {
                   display_name: sDisplayName,
                   from_email: sFromEmail,
@@ -698,7 +294,7 @@ export function AdminExtendedModules({
                 setSSmtpPass("");
                 await loadSection();
                 onNotify("ok", `Saved sender configuration for '${editSenderKey}'.`);
-              }}
+              })}
               className="bg-asrt-accent px-4 py-2 font-mono text-[11px] font-semibold uppercase text-white"
             >
               Save Sender Config
@@ -715,17 +311,18 @@ export function AdminExtendedModules({
             />
             <button
               type="button"
-              onClick={async () => {
-                if (!testToEmail.trim()) return;
+              disabled={emailBusy || !testToEmail.trim()}
+              onClick={() => void emailAction(async () => {
+                if (!window.confirm("Send a test using the saved sender configuration to " + testToEmail.trim() + "?")) return;
                 const res = await adminApi.testEmailSender(editSenderKey, testToEmail.trim());
                 await loadSection();
                 onNotify(
                   res.success ? "ok" : "err",
                   res.success
-                    ? `Genuine SMTP test succeeded! Sender '${editSenderKey}' is now verified.`
-                    : `SMTP test failed honestly: ${res.error}`
+                    ? "SMTP relay accepted the message. Enable Active and save to start sending."
+                    : "SMTP test failed. " + res.error
                 );
-              }}
+              })}
               className="border border-emerald-500/40 px-4 py-2 font-mono text-[11px] uppercase text-emerald-300"
             >
               Run Real SMTP Test
@@ -760,18 +357,22 @@ export function AdminExtendedModules({
         </div>
 
         <form
-          onSubmit={async (e) => {
+          onSubmit={(e) => {
             e.preventDefault();
-            await adminApi.createEmailCampaign({
-              sender_key: campSender,
-              audience_filter: campAudience,
-              subject: campSubject.trim(),
-              body_text: campBody.trim(),
+            void emailAction(async () => {
+              await adminApi.createEmailCampaign({
+                sender_key: campSender,
+                audience_filter: campAudience,
+                subject: campSubject.trim(),
+                body_text: campBody.trim(),
+                scheduled_for: sendAt ? new Date(sendAt).toISOString() : null,
+              });
+              setCampSubject("");
+              setCampBody("");
+              setSendAt("");
+              await loadSection();
+              onNotify("ok", "Campaign draft created. Review and approve before sending.");
             });
-            setCampSubject("");
-            setCampBody("");
-            await loadSection();
-            onNotify("ok", "Campaign draft created. Approve before sending.");
           }}
           className="space-y-3 border border-white/10 bg-black/40 p-4 text-xs"
         >
@@ -780,6 +381,7 @@ export function AdminExtendedModules({
           </p>
           <div className="grid gap-3 sm:grid-cols-3">
             <select
+              aria-label="Campaign sender"
               value={campSender}
               onChange={(e) => {
                 const v = e.target.value as "pit_shop" | "community_events";
@@ -792,17 +394,21 @@ export function AdminExtendedModules({
               <option value="community_events">Sender: ASRT / Discord &amp; Events</option>
             </select>
             <select
+              aria-label="Opted-in audience"
               value={campAudience}
               onChange={(e) => setCampAudience(e.target.value)}
               className="border border-white/15 bg-black/70 px-3 py-2 text-white"
             >
-              <option value="pit_shop_verified">Audience: Verified Pit Shop</option>
-              <option value="community_verified">Audience: Verified Community/Events</option>
-              <option value="all_verified">Audience: All Verified Subscribers</option>
+              {campSender === "pit_shop"
+                ? <option value="pit_shop_verified">Verified Pit Shop subscribers</option>
+                : <option value="community_verified">Verified community subscribers</option>}
             </select>
             <input
               type="text"
               required
+              minLength={3}
+              maxLength={220}
+              aria-label="Email subject"
               value={campSubject}
               onChange={(e) => setCampSubject(e.target.value)}
               placeholder="Email Subject"
@@ -812,16 +418,22 @@ export function AdminExtendedModules({
           <textarea
             rows={3}
             required
+            minLength={5}
+            maxLength={50000}
+            aria-label="Email body"
             value={campBody}
             onChange={(e) => setCampBody(e.target.value)}
             placeholder="Campaign message body..."
             className="w-full border border-white/15 bg-black/50 p-3 text-white"
           />
-          <button
-            type="submit"
-            className="bg-asrt-accent px-4 py-2 font-mono text-[11px] font-semibold uppercase text-white"
-          >
-            Save Campaign Draft
+          <label className="grid gap-1.5">
+            Optional send time · {Intl.DateTimeFormat().resolvedOptions().timeZone}
+            <input className="asrt-input max-w-sm" type="datetime-local" value={sendAt}
+              onChange={e => setSendAt(e.target.value)} />
+            Leave blank to send manually after approval.
+          </label>
+          <button type="submit" disabled={emailBusy} className="bg-asrt-accent px-4 py-2 font-mono text-xs font-semibold uppercase text-white">
+            Save campaign draft
           </button>
         </form>
 
@@ -835,37 +447,56 @@ export function AdminExtendedModules({
                 <p className="font-semibold text-white">
                   {String(c.subject)} ({String(c.sender_key)})
                 </p>
-                <p className="font-mono text-[10px] uppercase text-asrt-muted">
-                  Status: {String(c.status)} · Sent: {String(c.sent_count)} /{" "}
-                  {String(c.total_recipients)}
+                <p className="font-mono text-[11px] uppercase text-asrt-muted">
+                  {String(c.status)} · Relay accepted {String(c.sent_count)} / {String(c.total_recipients)}
+                  {" · Failed or suppressed "}{String(c.failed_count)}
                 </p>
+                {Boolean(c.scheduled_for) && <p>Send time · {new Date(String(c.scheduled_for)).toLocaleString()}</p>}
+                {preview?.id === c.id && preview && <div className="mt-3 max-w-2xl space-y-2 whitespace-pre-wrap break-words text-sm">
+                  <p>{preview.body_text}</p>
+                  {preview.body_html && <pre className="whitespace-pre-wrap break-all">{preview.body_html}</pre>}
+                </div>}
               </div>
-              <div className="flex gap-2">
-                {c.status === "draft" && (
+              <div className="flex flex-wrap gap-2">
+                <button type="button" disabled={emailBusy} className="border border-white/20 px-3 py-2"
+                  onClick={() => void emailAction(async () => {
+                    const body = await adminRequest<{ body_text: string; body_html: string }>("/admin/email/campaigns/" + c.id);
+                    setPreview({id:String(c.id), ...body});
+                  })}>Review</button>
+                {["draft", "scheduled", "approved"].includes(String(c.status)) && (
+                  <button type="button" disabled={emailBusy} className="border border-white/20 px-3 py-2"
+                    onClick={() => void emailAction(async () => {
+                      if (!window.confirm("Cancel this campaign? This cannot be undone.")) return;
+                      await adminRequest("/admin/email/campaigns/" + c.id + "/cancel", {method:"POST"});
+                      await loadSection();
+                      onNotify("ok", "Campaign cancelled.");
+                    })}>Cancel</button>
+                )}
+                {c.status === "draft" && preview?.id === c.id && (
                   <button
                     type="button"
-                    onClick={async () => {
+                    disabled={emailBusy}
+                    onClick={() => void emailAction(async () => {
+                      if (!window.confirm(c.scheduled_for ? "Approve this campaign for automatic dispatch at the selected time?" : "Approve this campaign for manual dispatch?")) return;
                       await adminApi.approveEmailCampaign(String(c.id));
                       await loadSection();
-                      onNotify("ok", "Campaign approved.");
-                    }}
+                      onNotify("ok", c.scheduled_for ? "Campaign approved and scheduled." : "Campaign approved.");
+                    })}
                     className="inline-flex items-center gap-1 bg-emerald-600 px-2.5 py-1 font-mono text-[10px] uppercase text-white"
                   >
                     <Check className="h-3 w-3" /> Approve
                   </button>
                 )}
-                {c.status === "approved" && (
+                {c.status === "approved" && preview?.id === c.id && (
                   <button
                     type="button"
-                    onClick={async () => {
-                      try {
-                        const r = await adminApi.sendEmailCampaign(String(c.id));
-                        await loadSection();
-                        onNotify("ok", `Campaign sent (${r.sent_count} delivered, ${r.failed_count} failed).`);
-                      } catch (err) {
-                        onNotify("err", err instanceof Error ? err.message : "Dispatch blocked.");
-                      }
-                    }}
+                    disabled={emailBusy}
+                    onClick={() => void emailAction(async () => {
+                      if (!window.confirm("Queue this campaign now for verified subscribers in the selected category?")) return;
+                      await adminApi.sendEmailCampaign(String(c.id));
+                      await loadSection();
+                      onNotify("ok", "Campaign queued. Check delivery history for SMTP handoffs.");
+                    })}
                     className="inline-flex items-center gap-1 bg-asrt-accent px-2.5 py-1 font-mono text-[10px] uppercase text-white"
                   >
                     <Send className="h-3 w-3" /> Dispatch
@@ -891,7 +522,7 @@ export function AdminExtendedModules({
   if (section === "media_enquiries") {
     return (
       <div className="space-y-8">
-        <div>
+        {(owner || permissions.includes("media:manage")) && <div>
           <h2 className="font-display text-2xl font-bold uppercase text-white">
             Media &amp; Image Library ({mediaItems.length})
           </h2>
@@ -933,9 +564,9 @@ export function AdminExtendedModules({
               </div>
             ))}
           </div>
-        </div>
+        </div>}
 
-        <div className="border-t border-white/10 pt-6">
+        {(owner || permissions.includes("enquiries:manage")) && <div className="border-t border-white/10 pt-6">
           <h3 className="font-display text-2xl font-bold uppercase text-white">
             Contact Enquiries ({enquiries.length})
           </h3>
@@ -972,9 +603,9 @@ export function AdminExtendedModules({
               <p className="text-asrt-muted">No contact submissions received yet.</p>
             )}
           </div>
-        </div>
+        </div>}
 
-        <div className="border-t border-white/10 pt-6">
+        {(owner || permissions.includes("cms:edit")) && <div className="border-t border-white/10 pt-6">
           <h3 className="font-display text-2xl font-bold uppercase text-white">
             Homepage Version History &amp; Rollback ({pageVersions.length})
           </h3>
@@ -1002,7 +633,7 @@ export function AdminExtendedModules({
               </div>
             ))}
           </div>
-        </div>
+        </div>}
       </div>
     );
   }
@@ -1119,9 +750,30 @@ export function AdminExtendedModules({
                   <span className="font-mono text-asrt-accent">{st.role.toUpperCase()}</span>
                 </p>
                 <p className="font-mono text-[10px] text-asrt-muted">
-                  Permissions: {st.role === "owner" ? "ALL (Immutable Owner Protection)" : st.permissions.join(", ") || "Role defaults"}
+                  Permissions: {st.role === "owner" ? "ALL (Immutable Owner Protection)" : st.permissions.join(", ") || "No module grants"}
                 </p>
               </div>
+              {st.role !== "owner" && <details className="w-full">
+                <summary className="cursor-pointer text-xs text-asrt-goldLight">Change permissions</summary>
+                <form className="mt-3 flex flex-wrap gap-3" onSubmit={async e => {
+                  e.preventDefault();
+                  const form = new FormData(e.currentTarget);
+                  if (!window.confirm("Change permissions and sign this staff member out?")) return;
+                  try {
+                    await adminApi.updateStaff(st.id, {permissions:form.getAll("grant"),role:form.get("role")});
+                    await loadSection();
+                    onNotify("ok","Staff access updated.");
+                  } catch (error) { onNotify("err", error instanceof Error ? error.message : "Could not update staff."); }
+                }}>
+                  <select className="bg-asrt-bg p-1" name="role" aria-label="Staff role" defaultValue={st.role}>
+                    {["editor","steward","admin"].map(role => <option key={role} value={role}>{role}</option>)}
+                  </select>
+                  {availPerms.map(p => <label key={p} className="text-xs">
+                    <input type="checkbox" name="grant" value={p} defaultChecked={st.permissions.includes(p)} /> {p}
+                  </label>)}
+                  <button className="border border-white/15 p-2 text-xs">Save permissions</button>
+                </form>
+              </details>}
               {st.role !== "owner" && (
                 <button
                   type="button"
@@ -1162,6 +814,8 @@ export function AdminExtendedModules({
               const res = await adminApi.createArcServiceToken(newTokenName, [
                 "events:read",
                 "drivers:verify",
+                "drivers:read",
+                "registrations:read",
               ]);
               setCreatedToken(res.raw_token);
               await loadSection();
@@ -1178,6 +832,21 @@ export function AdminExtendedModules({
           </div>
         )}
 
+        {((sysHealth?.arc_service_tokens ?? []) as {id:string; name:string; is_active:boolean; scopes:string[]}[]).map(token => (
+          <div key={token.id} className="flex flex-wrap items-center justify-between gap-2 border border-white/10 p-3 text-xs">
+            <span className="break-words">{token.name} · {token.scopes.join(", ")}</span>
+            {token.is_active ? <button type="button" className="border border-red-400/40 px-3 py-2 text-red-200"
+              onClick={async () => {
+                if (!window.confirm("Revoke this token immediately?")) return;
+                try {
+                  await adminRequest("/integrations/admin/service-tokens/" + token.id, {method:"DELETE"});
+                  setCreatedToken(null);
+                  await loadSection();
+                  onNotify("ok", "Token revoked.");
+                } catch (e) { onNotify("err", e instanceof Error ? e.message : "Revocation failed."); }
+              }}>Revoke</button> : <span>Revoked</span>}
+          </div>
+        ))}
         {sysHealth && (
           <div className="grid gap-3 sm:grid-cols-2 border border-white/10 bg-black/40 p-4">
             <div>
@@ -1190,10 +859,10 @@ export function AdminExtendedModules({
             <div>
               <p className="font-mono text-[10px] uppercase text-asrt-accent">External Providers</p>
               <ul className="mt-1 space-y-1 text-asrt-muted">
-                <li>Steam OpenID 2.0: {providers.steam_openid ? "Active" : "Off"}</li>
+                <li>Steam OpenID 2.0: {providers.steam_openid ? "Configured" : "Off"}</li>
                 <li>Steam Web API Key: {providers.steam_web_api_key_set ? "Configured" : "Not set in .env"}</li>
                 <li>Discord OAuth2: {providers.discord_oauth_configured ? "Configured" : "Not set in .env"}</li>
-                <li>iRacing OAuth2: {providers.iracing_oauth_configured ? "Configured" : "Paused by iRacing"}</li>
+                <li>iRacing OAuth2: {providers.iracing_oauth_configured ? "Configured" : "Not configured"}</li>
               </ul>
             </div>
           </div>

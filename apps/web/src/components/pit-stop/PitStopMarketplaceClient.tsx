@@ -7,7 +7,6 @@ import {
   ArrowRight,
   ExternalLink,
   Info,
-  Package,
   Search,
   ShoppingBag,
   Store,
@@ -21,20 +20,8 @@ import {
   resolveOfferRedirectUrl,
   type PitStopProductCard,
   type PublicRetailerItem,
+  type ShopCategory,
 } from "@/lib/marketplace-api";
-
-const CATEGORIES = [
-  { key: "all", label: "All Categories" },
-  { key: "wheelbase", label: "Wheelbases" },
-  { key: "steering_wheel", label: "Steering Wheels" },
-  { key: "pedals", label: "Pedals" },
-  { key: "cockpit", label: "Cockpits & Wheel Stands" },
-  { key: "seat", label: "Seats" },
-  { key: "shifters_handbrakes", label: "Shifters & Handbrakes" },
-  { key: "monitor", label: "Monitors" },
-  { key: "accessory", label: "Accessories" },
-  { key: "other", label: "Other Sim Gear" },
-];
 
 const PRICE_FILTER_LIMIT = 2_147_483_647;
 const PRICE_FILTER_CLASS =
@@ -49,6 +36,12 @@ export function PitStopMarketplaceClient() {
   const [loading, setLoading] = useState(true);
   const [isHiddenFromPublic, setIsHiddenFromPublic] = useState(false);
   const [adminPreviewMode, setAdminPreviewMode] = useState(false);
+  const [categories, setCategories] = useState<ShopCategory[]>([]);
+  const [error, setError] = useState("");
+  const [page, setPage] = useState({ filters: "", offset: 0 });
+  const [total, setTotal] = useState(0);
+  const [compare, setCompare] = useState<string[]>([]);
+  const selected = products.filter(p => compare.includes(p.id));
 
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
@@ -57,6 +50,8 @@ export function PitStopMarketplaceClient() {
   const [minimum, setMinimum] = useState("");
   const [maximum, setMaximum] = useState("");
   const [sort, setSort] = useState<"price_asc" | "price_desc" | "availability">("price_asc");
+  const filters = JSON.stringify([query, category, retailer, brand, minimum, maximum, sort]);
+  const offset = filters === page.filters ? page.offset : 0;
   const minPriceInr = minimum ? Number(minimum) : undefined;
   const maxPriceInr = maximum ? Number(maximum) : undefined;
   const invalidPrice = [minPriceInr, maxPriceInr].some(
@@ -92,8 +87,10 @@ export function PitStopMarketplaceClient() {
     if (isHiddenFromPublic || priceError) return;
     let active = true;
     setLoading(true);
-    marketplaceApi
+    setError("");
+    const delay = setTimeout(() => marketplaceApi
       .listProducts({
+        offset,
         q: query.trim() || undefined,
         category,
         retailer,
@@ -105,6 +102,9 @@ export function PitStopMarketplaceClient() {
       .then((res) => {
         if (!active) return;
         setProducts(res.products);
+        setCategories(res.categories);
+        setTotal(res.total);
+        setCompare(ids => ids.filter(id => res.products.some(p => p.id === id)));
         setAvailableBrands(res.available_brands ?? []);
         setCanFilterByPrice(res.price_filter_available ?? false);
         setDisclosure(res.disclosure);
@@ -116,15 +116,17 @@ export function PitStopMarketplaceClient() {
         if (e.code === "pit_shop_hidden") {
           setIsHiddenFromPublic(true);
         }
+        setError("We couldn’t load the catalogue. Please try again shortly.");
         setProducts([]);
       })
       .finally(() => {
         if (active) setLoading(false);
-      });
+      }), 180);
     return () => {
+      clearTimeout(delay);
       active = false;
     };
-  }, [query, category, retailer, brand, minPriceInr, maxPriceInr, sort, isHiddenFromPublic, priceError]);
+  }, [query, category, retailer, brand, minPriceInr, maxPriceInr, sort, isHiddenFromPublic, priceError, offset]);
 
   const hasActiveFilters =
     category !== "all" || retailer !== "all" || Boolean(query.trim() || brand || minimum || maximum);
@@ -199,12 +201,6 @@ export function PitStopMarketplaceClient() {
               >
                 ← Main ASRT Community
               </Link>
-              <Link
-                href="/admin"
-                className="border border-white/15 bg-asrt-surface px-4 py-2.5 font-mono text-xs uppercase tracking-wider text-asrt-muted hover:border-asrt-accent hover:text-white"
-              >
-                Marketplace Admin
-              </Link>
             </div>
           </div>
 
@@ -224,6 +220,7 @@ export function PitStopMarketplaceClient() {
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-asrt-muted" />
               <input
                 type="search"
+                maxLength={120}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search MOZA R5, Simagic, pedals, cockpit..."
@@ -235,12 +232,12 @@ export function PitStopMarketplaceClient() {
               value={retailer}
               onChange={(e) => setRetailer(e.target.value)}
               aria-label="Filter by Indian retailer"
-              className="border border-white/15 bg-black/60 px-3 py-2.5 text-sm text-white md:col-span-4"
+              className="min-w-0 border border-white/15 bg-black/60 px-3 py-2.5 text-sm text-white md:col-span-4"
             >
               <option value="all">All Participating Indian Retailers ({retailers.length})</option>
               {retailers.map((r) => (
                 <option key={r.id} value={r.slug}>
-                  {r.name} ({r.affiliate_status})
+                  {r.name}
                 </option>
               ))}
             </select>
@@ -312,12 +309,13 @@ export function PitStopMarketplaceClient() {
           )}
 
           <div className="mt-4 flex flex-wrap items-center gap-1.5">
-            {CATEGORIES.map((c) => (
+            {[{ key: "all", label: "All categories" }, ...categories].map((c) => (
               <button
                 key={c.key}
                 type="button"
                 onClick={() => setCategory(c.key)}
-                className={`border px-3 py-1.5 font-mono text-[11px] uppercase tracking-wider transition-colors ${
+                aria-pressed={category === c.key}
+                className={`min-h-11 border px-3 py-1.5 font-mono text-[11px] uppercase tracking-wider transition-colors ${
                   category === c.key
                     ? "border-asrt-accent bg-asrt-accent/20 text-white"
                     : "border-white/10 bg-black/40 text-asrt-muted hover:text-white"
@@ -350,23 +348,48 @@ export function PitStopMarketplaceClient() {
       {/* Canonical Product Comparison Grid */}
       <section className="py-12 lg:py-16">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-          {priceError ? (
-            <p role="alert" className="text-sm text-amber-300">{priceError}</p>
+          {priceError || error ? (
+            <p role="alert" className="text-sm text-amber-300">{priceError || error}</p>
           ) : loading ? (
             <p className="font-mono text-xs uppercase tracking-widest text-asrt-muted">
               Loading verified ASRT.co Pit Shop offers...
             </p>
           ) : products.length > 0 ? (
+            <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-asrt-muted">
+              <span>{offset + 1}–{offset + products.length} of {total} products</span>
+              <span>Select up to three products on this page to compare</span>
+            </div>
+            {selected.length > 0 && (
+              <aside className="asrt-panel space-y-3 p-5">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-display text-2xl font-bold uppercase text-white">Compare hardware</h2>
+                  <button type="button" className="min-h-11 px-3 text-sm text-asrt-goldLight" onClick={() => setCompare([])}>Clear</button>
+                </div>
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {selected.map(item => (
+                    <div key={item.id} className="min-w-0 space-y-1 border-l border-asrt-gold pl-4 text-sm text-asrt-muted [overflow-wrap:anywhere]">
+                      <Link className="font-semibold text-white underline" href={`/pit-shop/${item.slug}`}>{item.name}</Link>
+                      <p>{item.brand} · {item.model} · {item.variant}</p>
+                      <p>{item.category_label}</p>
+                      <p>{formatInr(item.min_price_inr)} · {item.best_availability.replaceAll("_", " ")}</p>
+                      <p>{item.retailers.join(", ")}</p>
+                      <p>{item.description}</p>
+                    </div>
+                  ))}
+                </div>
+              </aside>
+            )}
             <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
               {products.map((product) => (
                 <article
                   key={product.id}
-                  className="asrt-panel asrt-panel-chamfer flex flex-col justify-between p-6"
+                  className="asrt-panel asrt-panel-chamfer flex min-w-0 flex-col justify-between p-5 [overflow-wrap:anywhere]"
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
                       <span className="font-mono text-[10px] uppercase tracking-widest text-asrt-accent">
-                        {product.brand} · {product.category.replace("_", " ")}
+                        {product.brand} · {product.category_label}
                       </span>
                       {product.sponsored_label && (
                         <span className="border border-amber-400/40 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] uppercase text-amber-300">
@@ -376,6 +399,8 @@ export function PitStopMarketplaceClient() {
                     </div>
 
                     <Link href={`/pit-shop/${product.slug}`} className="group block">
+                      {product.image_url && <img src={product.image_url} alt={product.name} loading="lazy"
+                        referrerPolicy="no-referrer" className="mt-4 h-44 w-full object-contain" />}
                       <h2 className="mt-2 font-display text-2xl font-bold uppercase text-white group-hover:text-asrt-accent">
                         {product.name}
                       </h2>
@@ -385,9 +410,9 @@ export function PitStopMarketplaceClient() {
                     </p>
 
                     <div className="mt-5 border-y border-white/[0.08] py-4">
-                      <div className="flex items-baseline justify-between">
+                      <div className="flex flex-wrap items-baseline justify-between">
                         <span className="font-mono text-[10px] uppercase text-asrt-muted">
-                          Best Verified Price
+                          Lowest listed price
                         </span>
                         <span className="font-display text-3xl font-extrabold text-white">
                           {formatInr(product.min_price_inr)}
@@ -396,17 +421,17 @@ export function PitStopMarketplaceClient() {
                       <p className="mt-1 flex items-center justify-between font-mono text-[11px] text-asrt-muted">
                         <span className="inline-flex items-center gap-1">
                           <Store className="h-3.5 w-3.5 text-asrt-accent" />
-                          {product.offer_count} Indian retailer
+                          {product.offer_count} offer
                           {product.offer_count === 1 ? "" : "s"}
                         </span>
-                        <span className="uppercase text-emerald-400">
-                          {product.best_availability.replace("_", " ")}
+                        <span className="uppercase text-white">
+                          {product.best_availability.replaceAll("_", " ")}
                         </span>
                       </p>
                       {product.has_stale_offer && (
                         <p className="mt-2 inline-flex items-center gap-1 text-[11px] text-amber-300">
                           <AlertTriangle className="h-3.5 w-3.5" />
-                          One or more retailer prices are over 14 days old
+                          A feed is unavailable or over 14 days old. Confirm prices at the store.
                         </p>
                       )}
                     </div>
@@ -422,7 +447,7 @@ export function PitStopMarketplaceClient() {
                               {offer.retailer_name}
                             </p>
                             <p className="font-mono text-[10px] uppercase text-asrt-muted">
-                              {offer.availability_status.replace("_", " ")}
+                              {offer.availability_status.replaceAll("_", " ")}
                               {offer.is_affiliate_approved ? " · Affiliate" : ""}
                             </p>
                           </div>
@@ -435,7 +460,8 @@ export function PitStopMarketplaceClient() {
                               target="_blank"
                               rel="noopener noreferrer sponsored"
                               title={`Visit ${offer.retailer_name}`}
-                              className="border border-white/15 p-1 text-asrt-accent hover:border-asrt-accent"
+                              aria-label={`Visit ${offer.retailer_name}`}
+                              className="border border-white/15 p-3 text-asrt-accent hover:border-asrt-accent"
                             >
                               <ExternalLink className="h-3.5 w-3.5" />
                             </a>
@@ -445,6 +471,12 @@ export function PitStopMarketplaceClient() {
                     </div>
                   </div>
 
+                  <label className="mt-3 flex min-h-11 items-center gap-2 text-sm text-asrt-muted">
+                    <input type="checkbox" checked={compare.includes(product.id)}
+                      disabled={compare.length >= 3 && !compare.includes(product.id)}
+                      onChange={e => setCompare(e.target.checked ? [...compare, product.id] : compare.filter(id => id !== product.id))} />
+                    Compare product
+                  </label>
                   <Link
                     href={`/pit-shop/${product.slug}`}
                     className="mt-5 inline-flex items-center justify-between border border-white/15 bg-white/[0.03] px-4 py-2.5 font-mono text-xs uppercase tracking-wider text-white hover:border-asrt-accent"
@@ -455,32 +487,27 @@ export function PitStopMarketplaceClient() {
                 </article>
               ))}
             </div>
+            {total > 24 && <nav aria-label="Product pages" className="flex justify-between gap-4">
+              <button type="button" disabled={!offset} className="min-h-11 border border-white/20 px-4 text-sm text-white disabled:opacity-40"
+                onClick={() => setPage({ filters, offset: offset - 24 })}>Previous</button>
+              <button type="button" disabled={offset + products.length >= total} className="min-h-11 border border-white/20 px-4 text-sm text-white disabled:opacity-40"
+                onClick={() => setPage({ filters, offset: offset + 24 })}>Next</button>
+            </nav>}
+            </div>
           ) : (
             <div className="space-y-8">
               <div className="asrt-panel p-8 sm:p-10">
                 <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
                   <div className="max-w-2xl">
-                    <p className="asrt-eyebrow">Verified Hardware Catalog · Zero Invented Offers</p>
+                    <p className="asrt-eyebrow">Sim racing hardware</p>
                     <h2 className="mt-3 font-display text-3xl font-bold uppercase text-white sm:text-4xl">
                       {hasActiveFilters
                         ? "No Matching Hardware Offers Found"
                         : "Awaiting Approved Indian Retailer Feeds"}
                     </h2>
                     <p className="mt-3 text-sm leading-relaxed text-asrt-muted">
-                      ASRT.co Pit Shop displays genuine manufacturer and retailer product
-                      photography, live INR pricing, and verified stock strictly from onboarded
-                      Indian retailers. No placeholder products, invented models, or artificial gear
-                      listings are shown.
+                      {hasActiveFilters ? "Try another category or clear the filters." : "When retailers publish approved offers, you’ll see their prices, stock and last update here."}
                     </p>
-                  </div>
-                  <div className="flex shrink-0 flex-wrap gap-3">
-                    <Link
-                      href="/admin"
-                      className="asrt-panel-chamfer inline-flex items-center gap-2 bg-asrt-accent px-5 py-3 font-mono text-xs font-semibold uppercase tracking-wider text-white hover:bg-asrt-accentHover"
-                    >
-                      <Package className="h-4 w-4" />
-                      <span>Onboard Retailers in Admin</span>
-                    </Link>
                   </div>
                 </div>
 
@@ -490,48 +517,7 @@ export function PitStopMarketplaceClient() {
                     Supported Sim-Racing Equipment Categories
                   </p>
                   <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                    {[
-                      {
-                        key: "wheelbases",
-                        title: "Direct-Drive Wheelbases",
-                        note: "Entry to flagship high-torque servo bases with INR comparison.",
-                      },
-                      {
-                        key: "steering_wheels",
-                        title: "GT & Formula Wheels",
-                        note: "Quick-release rims, carbon plates, rotary encoders, and dual clutches.",
-                      },
-                      {
-                        key: "pedals",
-                        title: "Load-Cell & Hydraulic Pedals",
-                        note: "Progressive brake feel, elastomer stacks, and heel plates.",
-                      },
-                      {
-                        key: "cockpits",
-                        title: "Aluminium Profile Rigs",
-                        note: "8020/4080 extrusion cockpits, wheel stands, and stiff mounts.",
-                      },
-                      {
-                        key: "seats",
-                        title: "Racing Bucket Seats",
-                        note: "Fibreglass and reclining sim seats with bracket compatibility.",
-                      },
-                      {
-                        key: "shifters_handbrakes",
-                        title: "Shifters & Handbrakes",
-                        note: "H-pattern, sequential shifters, and load-cell handbrakes.",
-                      },
-                      {
-                        key: "monitors",
-                        title: "Triples & Ultrawide Displays",
-                        note: "High-refresh sim displays and integrated freestanding mounts.",
-                      },
-                      {
-                        key: "accessories",
-                        title: "Telemetry & Accessories",
-                        note: "Button boxes, DDU screens, bass shakers, and racing gloves.",
-                      },
-                    ].map((cat) => (
+                    {categories.map((cat) => (
                       <button
                         key={cat.key}
                         type="button"
@@ -540,14 +526,11 @@ export function PitStopMarketplaceClient() {
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-display text-lg font-bold uppercase text-white group-hover:text-asrt-goldLight">
-                            {cat.title}
+                            {cat.label}
                           </span>
                           <ShoppingBag className="h-3.5 w-3.5 shrink-0 text-white/35 group-hover:text-asrt-goldLight" />
                         </div>
                         <p className="mt-1.5 text-xs leading-relaxed text-white/55">{cat.note}</p>
-                        <p className="mt-3 font-mono text-[10px] uppercase tracking-wider text-white/40">
-                          0 live retailer offers
-                        </p>
                       </button>
                     ))}
                   </div>

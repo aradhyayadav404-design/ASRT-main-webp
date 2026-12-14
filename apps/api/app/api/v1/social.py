@@ -26,12 +26,12 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.access_policy import evaluate_access_context, require_verified_member_access
+from app.core.access_policy import evaluate_access_context, is_steam_identity_verified, require_verified_member_access
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, get_db
 from app.core.security import SESSION_COOKIE_NAME, decode_access_token, get_current_user
@@ -78,11 +78,12 @@ async def _socket_driver_id(websocket: WebSocket) -> str:
     origin = websocket.headers.get("origin")
     if origin is not None and origin not in get_settings().cors_origin_list:
         raise WebSocketException(code=4403)
-    token = websocket.cookies.get(SESSION_COOKIE_NAME) or websocket.query_params.get("token")
+    token = websocket.cookies.get(SESSION_COOKIE_NAME)
     if not token:
         raise WebSocketException(code=4401)
     try:
-        user_id = decode_access_token(token).get("sub")
+        session = decode_access_token(token)
+        user_id = session.get("sub")
     except HTTPException as exc:
         raise WebSocketException(code=4401) from exc
     if not user_id:
@@ -99,7 +100,7 @@ async def _socket_driver_id(websocket: WebSocket) -> str:
         logger.warning("Could not recheck ASRT social WebSocket access", exc_info=True)
         raise WebSocketException(code=1011) from exc
 
-    if account is None or not account[0].is_active:
+    if account is None or not account[0].is_active or account[0].session_version != session.get("version", 0):
         raise WebSocketException(code=4401)
     user, driver = account
     access = evaluate_access_context(user, driver, allow_staff_preview=False)
@@ -171,15 +172,16 @@ def canonical_pair_key(driver_a: str, driver_b: str) -> str:
 
 
 def _driver_summary(driver: DriverProfile) -> dict[str, Any]:
+    visible = driver.is_public and driver.profile_display_consent and driver.approval_status == "approved"
     return {
         "driver_id": driver.id,
-        "slug": driver.slug,
-        "racing_name": driver.racing_name,
-        "avatar_url": driver.approved_portrait_url or driver.avatar_url or "",
-        "is_sim_shepherd": driver.is_sim_shepherd,
-        "steam_verified": driver.steam_verified_at is not None,
-        "discord_linked": driver.discord_linked_at is not None,
-        "discord_username": driver.discord_username,
+        "slug": driver.slug if visible else "",
+        "racing_name": driver.racing_name if visible else "Private driver",
+        "avatar_url": (driver.approved_portrait_url or driver.avatar_url or "") if visible else "",
+        "is_sim_shepherd": visible and driver.is_sim_shepherd,
+        "steam_verified": visible and is_steam_identity_verified(driver),
+        "discord_linked": visible and bool(driver.discord_user_id and driver.discord_linked_at),
+        "discord_username": driver.discord_username if visible and driver.share_discord_with_members else None,
     }
 
 
@@ -208,7 +210,7 @@ async def _is_blocked_between(db: AsyncSession, driver_a: str, driver_b: str) ->
                 )
             )
         )
-    ).scalar_one_or_none()
+    ).scalar()
     return row is not None
 
 
@@ -286,7 +288,8 @@ async def list_friends_and_requests(
     drivers_map: dict[str, DriverProfile] = {}
     if other_ids:
         drv_rows = (
-            await db.execute(select(DriverProfile).where(DriverProfile.id.in_(other_ids)))
+            await db.execute(select(DriverProfile).join(User, DriverProfile.user_id == User.id)
+                             .where(DriverProfile.id.in_(other_ids), User.is_active.is_(True)))
         ).scalars().all()
         drivers_map = {d.id: d for d in drv_rows}
 
@@ -351,11 +354,14 @@ async def send_friend_request(
     if target_driver_id == me.id:
         raise HTTPException(status_code=400, detail="You cannot send a friend request to yourself.")
 
-    target = (
-        await db.execute(select(DriverProfile).where(DriverProfile.id == target_driver_id))
-    ).scalar_one_or_none()
-    if target is None:
+    row = (await db.execute(
+        select(DriverProfile, User).join(User, DriverProfile.user_id == User.id)
+        .where(DriverProfile.id == target_driver_id, DriverProfile.is_public.is_(True),
+               DriverProfile.profile_display_consent.is_(True), DriverProfile.approval_status == "approved")
+    )).one_or_none()
+    if row is None or evaluate_access_context(row.User, row.DriverProfile, allow_staff_preview=False).state != "verified_member":
         raise HTTPException(status_code=404, detail="Target driver not found.")
+    target = row.DriverProfile
 
     if await _is_blocked_between(db, me.id, target.id):
         raise HTTPException(
@@ -365,7 +371,7 @@ async def send_friend_request(
 
     pkey = canonical_pair_key(me.id, target.id)
     existing = (
-        await db.execute(select(Friendship).where(Friendship.pair_key == pkey))
+        await db.execute(select(Friendship).where(Friendship.pair_key == pkey).with_for_update())
     ).scalar_one_or_none()
 
     if existing is not None:
@@ -395,12 +401,16 @@ async def send_friend_request(
         DriverNotification(
             driver_id=target.id,
             category="social",
-            title=f"New Friend Request from {me.racing_name}",
-            message=f"{me.racing_name} sent you an ASRT friend request.",
-            link_href="/drivers/portal#friends",
+            title="New friend request",
+            message="A member sent you an ASRT friend request.",
+            link_href="/drivers/portal?tab=friends",
         )
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="A friend request already exists.") from exc
     await db.refresh(friendship)
     await ws_manager.send_to_driver(
         target.id,
@@ -440,8 +450,8 @@ async def accept_friend_request(
         DriverNotification(
             driver_id=fr.requester_driver_id,
             category="social",
-            title=f"{me.racing_name} Accepted Your Friend Request",
-            message=f"You and {me.racing_name} are now ASRT friends and can message privately.",
+            title="Friend request accepted",
+            message="You can now message your new ASRT friend privately.",
             link_href="/drivers/portal#chat",
         )
     )
@@ -601,6 +611,8 @@ async def submit_user_or_message_report(
         ).scalar_one_or_none()
         if msg is None:
             raise HTTPException(status_code=404, detail="Reported message not found.")
+        if msg.sender_driver_id != target.id:
+            raise HTTPException(status_code=400, detail="The reported driver did not send this message.")
         # Reporter must be a participant in that conversation
         part = (
             await db.execute(
@@ -692,7 +704,8 @@ async def list_conversations(
     drivers_map: dict[str, DriverProfile] = {}
     if other_ids:
         rows = (
-            await db.execute(select(DriverProfile).where(DriverProfile.id.in_(other_ids)))
+            await db.execute(select(DriverProfile).join(User, DriverProfile.user_id == User.id)
+                             .where(DriverProfile.id.in_(other_ids), User.is_active.is_(True)))
         ).scalars().all()
         drivers_map = {d.id: d for d in rows}
 
@@ -714,14 +727,14 @@ async def list_conversations(
             )
         ).scalar_one_or_none()
 
-        unread_query = select(DirectMessage.id).where(
+        unread_query = select(func.count(DirectMessage.id)).where(
             DirectMessage.conversation_id == conv.id,
             DirectMessage.sender_driver_id != me.id,
             DirectMessage.is_deleted.is_(False),
         )
         if my_part.last_read_at is not None:
             unread_query = unread_query.where(DirectMessage.created_at > my_part.last_read_at)
-        unread_count = len((await db.execute(unread_query)).scalars().all())
+        unread_count = await db.scalar(unread_query) or 0
         total_unread += unread_count
 
         fr = await _get_friendship(db, me.id, other_part.driver_id)
@@ -804,27 +817,34 @@ async def list_conversation_messages(
                 )
             )
         ).scalar_one_or_none()
-        if pivot is not None:
-            query = query.where(DirectMessage.created_at < pivot)
+        if pivot is None:
+            raise HTTPException(status_code=404, detail="Message cursor not found.")
+        query = query.where(or_(
+            DirectMessage.created_at < pivot,
+            and_(DirectMessage.created_at == pivot, DirectMessage.id < before_id),
+        ))
 
     rows = (
-        await db.execute(query.order_by(DirectMessage.created_at.desc()).limit(limit))
+        await db.execute(query.order_by(DirectMessage.created_at.desc(), DirectMessage.id.desc()).limit(limit + 1))
     ).scalars().all()
-    rows = list(reversed(rows))
+    has_older = len(rows) > limit
+    rows = list(reversed(rows[:limit]))
 
-    if mark_read:
-        my_part.last_read_at = datetime.now(timezone.utc)
+    if mark_read and not before_id and rows:
+        my_part.last_read_at = rows[-1].created_at
         await db.commit()
 
     return {
         "conversation_id": conv.id,
         "other_driver_id": other_part.driver_id,
+        "has_older": has_older,
         "messages": [
             {
                 "id": m.id,
                 "conversation_id": m.conversation_id,
                 "sender_driver_id": m.sender_driver_id,
                 "is_mine": m.sender_driver_id == me.id,
+                "read": bool(m.sender_driver_id == me.id and other_part.last_read_at and m.created_at <= other_part.last_read_at),
                 "body": "" if m.is_deleted else m.body,
                 "is_deleted": m.is_deleted,
                 "is_reported": m.is_reported,
@@ -953,7 +973,7 @@ async def update_discord_preferences(
 
 
 # ---------------------------------------------------------------------------
-# Lightweight WebSocket Live Messaging Endpoint (cookie or query token auth)
+# Lightweight WebSocket Live Messaging Endpoint (session cookie only)
 # ---------------------------------------------------------------------------
 @router.websocket("/ws")
 async def social_websocket(websocket: WebSocket):

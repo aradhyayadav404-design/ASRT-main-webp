@@ -66,6 +66,9 @@ class RetailerIntegration(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     affiliate_params_json: Mapped[dict[str, str]] = mapped_column(JSON, default=dict, nullable=False)
     sync_interval_minutes: Mapped[int] = mapped_column(Integer, default=360, nullable=False)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # Existing integrations stay manual until the owner explicitly enables remote refresh.
+    auto_refresh: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     # never | success | error
     last_sync_status: Mapped[str] = mapped_column(String(32), default="never", nullable=False)
@@ -74,12 +77,24 @@ class RetailerIntegration(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     retailer: Mapped[Retailer] = relationship(back_populates="integrations")
 
 
+class ProductCategory(Base, TimestampMixin):
+    """Overrides for built-in categories and owner-created product groups."""
+
+    __tablename__ = "product_categories"
+
+    key: Mapped[str] = mapped_column(String(48), primary_key=True)
+    label: Mapped[str] = mapped_column(String(80), nullable=False)
+    note: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
 class CanonicalProduct(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "canonical_products"
 
     slug: Mapped[str] = mapped_column(String(180), unique=True, nullable=False, index=True)
     brand: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(220), nullable=False, index=True)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     model: Mapped[str] = mapped_column(String(140), nullable=False, index=True)
     variant: Mapped[str] = mapped_column(String(140), default="Standard", nullable=False)
     # wheelbase | steering_wheel | pedals | cockpit | seat | shifter | handbrake | monitor | accessory | 3d_printed | bundle
@@ -137,6 +152,7 @@ class RetailerOffer(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     image_provenance: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     # authorized_api | partner_feed | csv_import | json_import | xml_import | manual_approved
     source_type: Mapped[str] = mapped_column(String(48), default="manual_approved", nullable=False)
+    feed_unavailable: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # pending_review | published | paused | broken | expired
     offer_status: Mapped[str] = mapped_column(
         String(32), default="pending_review", nullable=False, index=True

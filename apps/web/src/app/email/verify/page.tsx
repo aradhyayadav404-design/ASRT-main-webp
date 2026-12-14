@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
 
 import { PUBLIC_API_BASE } from "@/lib/api";
@@ -10,6 +10,7 @@ export default function EmailVerifyPage() {
   const [status, setStatus] = useState<"verifying" | "verified" | "error">("verifying");
   const [message, setMessage] = useState("Verifying your email subscription...");
   const [unsubToken, setUnsubToken] = useState<string | null>(null);
+  const submitted = useRef(false);
 
   useEffect(() => {
     const token =
@@ -21,6 +22,9 @@ export default function EmailVerifyPage() {
       setMessage("Verification token is missing.");
       return;
     }
+    // A verification link is single use, including during development effect replays.
+    if (submitted.current) return;
+    submitted.current = true;
     fetch(`${PUBLIC_API_BASE}/public/email/verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

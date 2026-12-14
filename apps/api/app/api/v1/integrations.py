@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.config import get_settings
 from app.core.security import (
     bearer_scheme,
     generate_service_token,
@@ -76,11 +77,13 @@ def require_service_token(required_scope: str):
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or revoked service token.",
             )
-        if record.expires_at and record.expires_at < datetime.now(timezone.utc):
+        if record.expires_at and racing_time_utc(record.expires_at) <= datetime.now(timezone.utc):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Service token has expired.",
             )
+        if record.service_type != "arc_bot":
+            raise HTTPException(status_code=403, detail="An ARC service credential is required.")
         if required_scope not in (record.scopes_json or []):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -91,6 +94,65 @@ def require_service_token(required_scope: str):
         return record
 
     return _guard
+
+
+@router.delete("/admin/service-tokens/{token_id}")
+async def revoke_service_token(token_id: str, db: AsyncSession = Depends(get_db),
+                               owner: User = Depends(require_roles("owner"))):
+    record = await db.get(ApiServiceToken, token_id)
+    if record is None:
+        raise HTTPException(404, "Service token not found.")
+    record.is_active = False
+    db.add(AdminAuditLog(actor_user_id=owner.id, action="integrations.service_token.revoke",
+                         resource_type="api_service_token", resource_id=record.id))
+    await db.commit()
+    return {"revoked": True}
+
+
+@router.get("/arc/members/{discord_user_id}")
+async def arc_linked_member(
+    discord_user_id: str,
+    service: ApiServiceToken = Depends(require_service_token("drivers:read")),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.core.access_policy import evaluate_access_context, get_discord_membership_verification
+    from app.models.drivers import DriverProfile
+
+    pair = (await db.execute(select(DriverProfile, User).join(User, DriverProfile.user_id == User.id)
+                            .where(DriverProfile.discord_user_id == discord_user_id, User.is_active.is_(True)))).first()
+    if not pair:
+        raise HTTPException(404, "No active linked driver.")
+    driver, user = pair
+    access = evaluate_access_context(user, driver, allow_staff_preview=False)
+    membership = get_discord_membership_verification(driver, get_settings().discord_membership_verification_ttl_hours)
+    db.add(AdminAuditLog(action="arc.member.read", resource_type="driver_profile", resource_id=driver.id,
+                         metadata_json={"service": service.id}))
+    await db.commit()
+    return {"driver_id": driver.id, "access": access.state, "membership": membership.status,
+            "expires_at": membership.expires_at, "onboarding": driver.onboarding_status,
+            "sim_shepherd": driver.is_sim_shepherd and access.state == "verified_member"}
+
+
+@router.get("/arc/events/{event_id}/registrations")
+async def arc_registration_summary(
+    event_id: str,
+    service: ApiServiceToken = Depends(require_service_token("registrations:read")),
+    db: AsyncSession = Depends(get_db),
+):
+    from sqlalchemy import func
+    from app.models.racing import EventEntry
+
+    event = await db.get(RacingEvent, event_id)
+    if not event or event.status == "draft":
+        raise HTTPException(404, "Event not found.")
+    statuses = await db.execute(select(EventEntry.status, func.count())
+                                 .where(EventEntry.event_id == event.id, EventEntry.status != "withdrawn")
+                                 .group_by(EventEntry.status))
+    db.add(AdminAuditLog(action="arc.registrations.read", resource_type="racing_event", resource_id=event.id,
+                         metadata_json={"service": service.id}))
+    await db.commit()
+    # Only delivery jobs may expose a consenting recipient's Discord destination.
+    return {"event_id": event.id, "counts": dict(statuses.all()), "capacity": event.max_entries}
 
 
 class WebhookEndpointCreate(BaseModel):
@@ -235,6 +297,9 @@ async def arc_upcoming_events(
                 "title": e.title,
                 "simulator": e.simulator,
                 "status": e.effective_status_at(now),
+                "eligibility": e.eligibility,
+                "registration_closes_at": racing_time_utc(e.registration_closes_at),
+                "max_entries": e.max_entries,
                 "starts_at": racing_time_utc(e.starts_at),
             }
             for e in events
@@ -243,6 +308,7 @@ async def arc_upcoming_events(
 
 
 class ArcDiscordMembershipVerifyRequest(BaseModel):
+    guild_id: str | None = Field(default=None, max_length=64)
     discord_user_id: str = Field(min_length=10, max_length=64)
     is_server_member: bool
 
@@ -269,7 +335,15 @@ async def arc_verify_discord_server_membership(
     if driver is None:
         raise HTTPException(status_code=404, detail="No ASRT driver linked to this Discord user ID.")
 
+    cfg = get_settings()
+    if cfg.is_production and not cfg.discord_guild_id.strip():
+        raise HTTPException(503, "Official Discord server is not configured.")
+    if cfg.discord_guild_id.strip() and payload.guild_id != cfg.discord_guild_id.strip():
+        raise HTTPException(403, "Provide the configured guild_id.")
+    db.add(AdminAuditLog(action="arc.membership.verify", resource_type="driver_profile",
+                         resource_id=driver.id, metadata_json={"service": _service.id, "member": payload.is_server_member}))
     driver.discord_server_member_verified = payload.is_server_member
+    driver.discord_membership_issue = "" if payload.is_server_member else "revoked"
     driver.discord_server_verified_at = datetime.now(timezone.utc) if payload.is_server_member else None
     await db.commit()
     return {
@@ -304,6 +378,8 @@ async def arc_handle_discord_guild_event(
 
     settings = get_settings()
     configured_guild = settings.discord_guild_id.strip()
+    if settings.is_production and not configured_guild:
+        raise HTTPException(503, "Official Discord server is not configured.")
     if configured_guild and payload.guild_id.strip() != configured_guild:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -333,14 +409,18 @@ async def arc_handle_discord_guild_event(
             "event_type": payload.event_type,
         }
 
+    db.add(AdminAuditLog(action="arc." + payload.event_type, resource_type="driver_profile",
+                         resource_id=driver.id, metadata_json={"service": _service.id}))
     if payload.discord_username.strip():
         driver.discord_username = payload.discord_username.strip()
 
     if payload.event_type == "member_leave":
         driver.discord_server_member_verified = False
+        driver.discord_membership_issue = "revoked"
         driver.discord_server_verified_at = None
     elif payload.event_type in ("member_join", "member_rejoin", "member_role_update"):
         driver.discord_server_member_verified = True
+        driver.discord_membership_issue = ""
         driver.discord_server_verified_at = now
 
     await db.commit()

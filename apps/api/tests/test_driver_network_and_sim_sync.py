@@ -57,6 +57,8 @@ async def _create_driver(
 
 def _mock_steam_client(games_by_steamid: dict[str, dict | int]) -> httpx.AsyncClient:
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["x-webapi-key"] == "test-steam-web-api-key"
+        assert "key" not in request.url.params
         steamid = request.url.params.get("steamid", "")
         entry = games_by_steamid.get(steamid, {"response": {}})
         if isinstance(entry, int):

@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter, useSearchParams } from "next/navigation";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -28,16 +28,10 @@ import {
 
 const STEPS = [
   { num: 1, title: "Identity & Photo" },
-  { num: 2, title: "Simulator Reflection & Classes" },
+  { num: 2, title: "Simulators & Classes" },
   { num: 3, title: "Accounts & Socials" },
   { num: 4, title: "History & Achievements" },
   { num: 5, title: "Privacy & Consent" },
-];
-
-const DEFAULT_SIMS = [
-  { key: "acc", label: "Assetto Corsa Competizione" },
-  { key: "lmu", label: "Le Mans Ultimate" },
-  { key: "iracing", label: "iRacing" },
 ];
 
 const RACING_CLASSES = ["GT3", "GT4", "LMGT3", "Hypercar", "LMP2", "Formula", "Touring"];
@@ -66,24 +60,16 @@ export function OnboardingWizardClient() {
   const [uploading, setUploading] = useState(false);
 
   // Step 2: Simulators & Experience
-  const [selectedSims, setSelectedSims] = useState<
-    Record<string, { enabled: boolean; in_game_name: string; primary_class: string }>
-  >({
-    acc: { enabled: false, in_game_name: "", primary_class: "GT3" },
-    lmu: { enabled: false, in_game_name: "", primary_class: "LMGT3" },
-    iracing: { enabled: false, in_game_name: "", primary_class: "GT3" },
-  });
-  const [customSimKey, setCustomSimKey] = useState("");
+  const checkedProfile = useRef("");
+  const [checkingLibrary, setCheckingLibrary] = useState(false);
+  const [libraryNote, setLibraryNote] = useState("");
   const [experienceLevel, setExperienceLevel] = useState("");
   const [preferredClasses, setPreferredClasses] = useState<string[]>([]);
 
   // Step 3: Discord & Socials
-  const [discordUsername, setDiscordUsername] = useState("");
   const [socials, setSocials] = useState<Record<string, string>>({
     youtube: "",
     instagram: "",
-    twitch: "",
-    x: "",
   });
 
   // Step 4: Achievements (always self_declared)
@@ -115,12 +101,9 @@ export function OnboardingWizardClient() {
         setAvatarUrl(p.avatar_url || p.steam_avatar_url || "");
         setExperienceLevel(p.experience_level || "");
         setPreferredClasses(p.preferred_classes_json || []);
-        setDiscordUsername(p.discord_username || "");
         setSocials({
           youtube: p.social_links_json?.youtube || "",
           instagram: p.social_links_json?.instagram || "",
-          twitch: p.social_links_json?.twitch || "",
-          x: p.social_links_json?.x || "",
         });
         setAchievements(p.achievements_json || []);
         setProfileDisplayConsent(p.profile_display_consent);
@@ -130,33 +113,41 @@ export function OnboardingWizardClient() {
         setShowRealNamePublicly(p.show_real_name_publicly);
         setShowStatsPublicly(p.show_stats_publicly);
 
-        const simMap: Record<string, { enabled: boolean; in_game_name: string; primary_class: string }> = {
-          acc: { enabled: false, in_game_name: "", primary_class: "GT3" },
-          lmu: { enabled: false, in_game_name: "", primary_class: "LMGT3" },
-          iracing: { enabled: false, in_game_name: "", primary_class: "GT3" },
-        };
-        for (const s of dash.simulators) {
-          simMap[s.simulator.toLowerCase()] = {
-            enabled: true,
-            in_game_name: s.in_game_name || "",
-            primary_class: s.primary_class || "",
-          };
-        }
-        setSelectedSims(simMap);
       })
       .catch(() => setAuthRequired(true))
       .finally(() => setLoading(false));
   }, [selectedRaceId]);
 
-  function buildPayload(nextStep: number, complete: boolean) {
-    const activeSims = Object.entries(selectedSims)
-      .filter(([, cfg]) => cfg.enabled)
-      .map(([key, cfg]) => ({
-        simulator: key,
-        in_game_name: cfg.in_game_name || null,
-        primary_class: cfg.primary_class || null,
-      }));
+  const checkLibrary = useCallback(async () => {
+    setCheckingLibrary(true);
+    setLibraryNote("");
+    try {
+      const { job, simulators } = await driverApi.syncSteamSimulators();
+      setData((previous) => previous ? { ...previous, simulators } : previous);
+      setLibraryNote(job.status === "synced"
+        ? job.games_detected ? "Steam library checked." : "Steam found no supported games in this library."
+        : job.error_message || "Steam library details are unavailable.");
+    } catch (error) {
+      setLibraryNote(error instanceof Error ? error.message : "Steam is temporarily unavailable.");
+    } finally {
+      setCheckingLibrary(false);
+    }
+  }, []);
 
+  const steam = data?.connected_accounts.steam;
+  const canCheckLibrary = Boolean(steam?.verified_ownership && steam.steam_web_api_configured);
+  useEffect(() => {
+    if (!canCheckLibrary || step !== 2 || !data || checkedProfile.current === data.profile.id) return;
+    checkedProfile.current = data.profile.id;
+    const last = data.sync_jobs?.find((job) => job.provider === "steam_library");
+    if (last && Date.now() - Date.parse(last.created_at) < 300_000) {
+      setLibraryNote(last.error_message || (last.games_detected ? "Steam library checked recently." : "No supported Steam games detected."));
+      return;
+    }
+    void checkLibrary();
+  }, [canCheckLibrary, checkLibrary, data, step]);
+
+  function buildPayload(nextStep: number, complete: boolean) {
     return {
       step: nextStep,
       complete,
@@ -167,8 +158,6 @@ export function OnboardingWizardClient() {
       bio,
       experience_level: experienceLevel,
       preferred_classes: preferredClasses,
-      simulators: activeSims,
-      discord_username: discordUsername,
       social_links: socials,
       achievements,
       profile_display_consent: profileDisplayConsent,
@@ -221,16 +210,6 @@ export function OnboardingWizardClient() {
     } finally {
       setUploading(false);
     }
-  }
-
-  function addCustomSimulator() {
-    const key = customSimKey.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
-    if (!key || key.length < 2) return;
-    setSelectedSims((prev) => ({
-      ...prev,
-      [key]: { enabled: true, in_game_name: "", primary_class: "" },
-    }));
-    setCustomSimKey("");
   }
 
   function addAchievement() {
@@ -312,14 +291,14 @@ export function OnboardingWizardClient() {
         <div className="mt-6 flex flex-wrap gap-2.5 border border-white/[0.08] bg-asrt-surface p-3.5 font-mono text-[10px] uppercase tracking-wider">
           <span className="inline-flex items-center gap-1.5 border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-emerald-300">
             <BadgeCheck className="h-3.5 w-3.5" />
-            Steam Verified: Ownership &amp; SteamID64
+            {steam?.verified_ownership ? "Steam identity verified" : "Steam identity unverified"}
           </span>
           <span className="inline-flex items-center gap-1.5 border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-sky-300">
             <ShieldCheck className="h-3.5 w-3.5" />
-            Admin Approved: Roster &amp; Official Results
+            ASRT verifies team membership and results
           </span>
           <span className="inline-flex items-center gap-1.5 border border-white/15 bg-black/40 px-2.5 py-1 text-asrt-muted">
-            Self-Declared: Simulators, Experience &amp; Achievements
+            Member provided · experience and achievements
           </span>
         </div>
 
@@ -470,44 +449,28 @@ export function OnboardingWizardClient() {
           {step === 2 && (
             <div className="space-y-6">
               <div className="border border-emerald-500/30 bg-emerald-500/[0.06] p-5">
-                <p className="font-mono text-xs uppercase tracking-wider text-emerald-300">
-                  Automatic Authorised Simulator Detection (No Manual Selection Required)
-                </p>
+                <h2 className="font-display text-2xl font-bold uppercase text-white">Your Steam library</h2>
                 <p className="mt-2 text-sm leading-relaxed text-asrt-muted">
-                  ASRT reflects your supported simulators — <strong>ACC</strong>,{" "}
-                  <strong>Assetto Corsa</strong> (including No Hesi),{" "}
-                  <strong>Le Mans Ultimate</strong>, and Steam-linked <strong>iRacing</strong> —
-                  automatically from official Steam Web API data whenever your Steam Game Details
-                  are set to Public. You do not need to manually pick simulators to complete
-                  onboarding.
+                  ASRT checks public Steam game details for ACC, Le Mans Ultimate, iRacing and Assetto Corsa.
+                  You can finish setup even when your library is private or unavailable.
                 </p>
-                <div className="mt-4 flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setStatusMsg(null);
-                      try {
-                        const res = await driverApi.syncSteamSimulators();
-                        setStatusMsg({
-                          type: res.job.status === "synced" ? "success" : "error",
-                          text:
-                            res.job.error_message ||
-                            `Steam reflection sync complete (${res.job.games_detected} simulator(s) detected).`,
-                        });
-                      } catch (err) {
-                        setStatusMsg({
-                          type: "error",
-                          text: err instanceof Error ? err.message : "Steam sync unavailable.",
-                        });
-                      }
-                    }}
-                    className="border border-emerald-400/50 bg-emerald-500/20 px-4 py-2 font-mono text-xs font-semibold uppercase text-emerald-200 hover:bg-emerald-500/30"
-                  >
-                    Sync Steam Simulators Now
-                  </button>
-                  <span className="font-mono text-[10px] uppercase text-asrt-muted">
-                    If your Steam games are private, ASRT displays &ldquo;Private / Unavailable&rdquo; — never 0 hours.
-                  </span>
+                <p role="status" className="mt-3 text-sm text-white">
+                  {!canCheckLibrary
+                    ? "Library checks are unavailable. You can refresh later in the Driver Portal."
+                    : checkingLibrary ? "Checking your games…" : libraryNote}
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {data.simulators.map((item) => (
+                    <span key={item.simulator} className="border border-emerald-500/40 px-3 py-2 text-xs uppercase text-emerald-200">
+                      {item.simulator} · {item.verification_source || "Verified"}
+                    </span>
+                  ))}
+                  {canCheckLibrary && !checkingLibrary && (
+                    <button type="button" onClick={checkLibrary}
+                      className="border border-white/25 px-4 py-2 text-sm text-white hover:border-asrt-accent">
+                      Refresh library
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -563,20 +526,11 @@ export function OnboardingWizardClient() {
 
           {step === 3 && (
             <div className="space-y-5">
-              <div>
-                <label className="block font-mono text-xs uppercase text-asrt-muted">
-                  Discord Handle (Optional · Self-Declared Until Discord OAuth2 Linked)
-                </label>
-                <input
-                  type="text"
-                  value={discordUsername}
-                  onChange={(e) => setDiscordUsername(e.target.value)}
-                  placeholder="your_discord_handle"
-                  className="mt-1.5 w-full border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-white"
-                />
-                <p className="mt-1.5 text-xs text-asrt-muted">
-                  Official Discord OAuth2 verification activates once DISCORD_CLIENT_ID &amp; SECRET are configured.
-                </p>
+              <div className="border border-white/10 p-4 text-sm text-asrt-muted">
+                <h2 className="mb-2 font-display text-xl font-bold uppercase text-white">Discord</h2>
+                {data.connected_accounts.discord.connected
+                  ? "Discord is linked. Check your ASRT membership in Connected Accounts."
+                  : "After setup, open Connected Accounts in the Driver Portal to link Discord and verify ASRT server membership."}
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2">
@@ -763,7 +717,7 @@ export function OnboardingWizardClient() {
                     onChange={(e) => setShowStatsPublicly(e.target.checked)}
                     className="h-4 w-4 accent-[#E10600]"
                   />
-                  <span>Show Verified Stats publicly</span>
+                  <span>Share simulator statistics with verified members and show my name in public race results</span>
                 </label>
               </div>
             </div>

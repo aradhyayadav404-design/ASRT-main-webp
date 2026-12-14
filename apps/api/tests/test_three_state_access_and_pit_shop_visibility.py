@@ -47,6 +47,8 @@ async def test_three_state_access_model_and_membership_revocation():
             user_id=u_target.id,
             slug="access-target-racer",
             racing_name="Verified Target Racer",
+            real_name="Members Only",
+            show_real_name_publicly=True,
             is_public=True,
             is_featured=True,
             is_sim_shepherd=True,
@@ -58,6 +60,7 @@ async def test_three_state_access_model_and_membership_revocation():
             steam_id_64="76561198000099001",
             steam_verified_at=now,
             discord_user_id="999000111222333444",
+            share_discord_with_members=True,
             discord_username="target_racer",
             discord_linked_at=now,
             discord_server_member_verified=True,
@@ -141,6 +144,14 @@ async def test_three_state_access_model_and_membership_revocation():
                 assert card["discord_user_id"] is None
                 for s in card["simulators"]:
                     assert s["lifetime_minutes"] is None
+
+            # Staff previews never inherit opted-in member fields.
+            preview = await client.get("/api/v1/public/drivers/access-target-racer", headers=hdr_owner)
+            assert preview.status_code == 200
+            profile = preview.json()["driver"]
+            assert profile["real_name"] is None and profile["discord_user_id"] is None
+            assert profile["simulators"][0]["lifetime_minutes"] is None
+            assert profile["asrt_participation"]["hidden"]
 
             # --- STATE B: STEAM ONLY (no Discord link) ---
             me_steam = (await client.get("/api/v1/auth/me", headers=hdr_steam)).json()

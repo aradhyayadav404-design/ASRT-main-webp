@@ -254,12 +254,13 @@ async def test_homepage_published_filtering_privacy_ordering_and_stale_deals():
             assert "real_name" not in drivers[0]
             assert "steam_id_64" not in drivers[0]
 
-            # Sim Shepherds multi-simulator membership verified
+            # The filter must match the card. A self-declared simulator is private.
             assert len(data["featured_sim_shepherds"]) == 1
             acc_res = await client.get("/api/v1/public/sim-shepherds?simulator=acc")
             lmu_res = await client.get("/api/v1/public/sim-shepherds?simulator=lmu")
             assert [d["slug"] for d in acc_res.json()] == ["pub-driver-1"]
-            assert [d["slug"] for d in lmu_res.json()] == ["pub-driver-1"]
+            assert lmu_res.status_code == 200
+            assert lmu_res.json() == []
 
             # Directories: 3 independent lists, unpublished excluded, javascript: URL sanitized
             assert [p["slug"] for p in data["featured_partners"]] == ["partner-pub"]

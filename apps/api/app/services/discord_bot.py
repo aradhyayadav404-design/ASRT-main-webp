@@ -48,6 +48,8 @@ def is_privileged_role_key(role_key: str) -> bool:
 
 
 def has_dangerous_discord_permissions(permissions_str: str | int | None) -> bool:
+    if permissions_str in (None, ""):
+        return True
     try:
         bits = int(permissions_str or 0)
     except (ValueError, TypeError):
@@ -269,6 +271,16 @@ async def verify_guild_and_bot_health(
             await http.aclose()
 
 
+async def _discord_snapshot_current(db: AsyncSession, driver: DriverProfile, *, lock: bool = True) -> bool:
+    """An in-flight bot request must never restore an unlinked or revoked identity."""
+    current = select(DriverProfile.id).where(
+        DriverProfile.id == driver.id,
+        DriverProfile.discord_user_id == driver.discord_user_id,
+        DriverProfile.updated_at == driver.updated_at,
+    )
+    return bool(await db.scalar(current.with_for_update() if lock else current))
+
+
 async def verify_driver_membership_and_sync_roles(
     db: AsyncSession,
     driver: DriverProfile,
@@ -298,10 +310,10 @@ async def verify_driver_membership_and_sync_roles(
             "message": "Link a verified Discord account via OAuth before server membership can be checked.",
         }
 
-    if not token or not guild_id:
+    if not token or not SNOWFLAKE_RE.fullmatch(guild_id):
         return {
             "status": "bot_unconfigured",
-            "is_server_member": bool(driver.discord_server_member_verified),
+            "is_server_member": False,
             "roles_assigned": [],
             "roles_skipped": [],
             "message": (
@@ -312,6 +324,11 @@ async def verify_driver_membership_and_sync_roles(
 
     headers = {"Authorization": f"Bot {token}"}
     discord_uid = driver.discord_user_id.strip()
+    changed = {
+        "status": "account_changed", "is_server_member": False,
+        "roles_assigned": [], "roles_skipped": [],
+        "message": "Your account changed during verification. Refresh the portal and try again.",
+    }
     own_client = client is None
     http = client or httpx.AsyncClient(timeout=10.0)
     try:
@@ -320,7 +337,10 @@ async def verify_driver_membership_and_sync_roles(
         )
         if mem_res.status_code == 404:
             # User is NOT in the ASRT Discord server -> fail closed & revoke immediately!
+            if not await _discord_snapshot_current(db, driver):
+                return changed
             driver.discord_server_member_verified = False
+            driver.discord_membership_issue = "not_in_server"
             driver.discord_server_verified_at = None
             state.last_sync_at = now
             state.status = "healthy"
@@ -340,11 +360,12 @@ async def verify_driver_membership_and_sync_roles(
             )
 
         member_data = mem_res.json()
+        if str((member_data.get("user") or {}).get("id", "")) != discord_uid:
+            raise RuntimeError("Discord did not return the linked member.")
         current_role_ids = {str(r) for r in (member_data.get("roles") or [])}
 
-        # Member confirmed in configured ASRT guild -> grant fresh State C timestamp
-        driver.discord_server_member_verified = True
-        driver.discord_server_verified_at = now
+        if not await _discord_snapshot_current(db, driver, lock=False):
+            return changed
 
         # Fetch guild roles to enforce role hierarchy & dangerous permission bit block
         roles_by_id: dict[str, dict[str, Any]] = {}
@@ -381,6 +402,9 @@ async def verify_driver_membership_and_sync_roles(
                 skipped.append({"role_key": m.role_key, "reason": "already_assigned"})
                 continue
             guild_role = roles_by_id.get(rid)
+            if guild_role is None or guild_role.get("managed") or not bot_top_pos or state.guild_id != guild_id:
+                skipped.append({"role_key": m.role_key, "reason": "role_or_hierarchy_unverified"})
+                continue
             if guild_role is not None:
                 if has_dangerous_discord_permissions(guild_role.get("permissions")):
                     skipped.append(
@@ -404,6 +428,11 @@ async def verify_driver_membership_and_sync_roles(
                     {"role_key": m.role_key, "reason": f"discord_api_http_{put_res.status_code}"}
                 )
 
+        if not await _discord_snapshot_current(db, driver):
+            return changed
+        driver.discord_server_member_verified = True
+        driver.discord_membership_issue = ""
+        driver.discord_server_verified_at = now
         state.last_sync_at = now
         state.last_verified_at = now
         state.status = "healthy"
@@ -418,8 +447,12 @@ async def verify_driver_membership_and_sync_roles(
             "roles_skipped": skipped,
             "message": "ASRT Discord server membership verified via official Discord Bot API.",
         }
-    except (httpx.HTTPError, RuntimeError) as exc:
+    except (httpx.HTTPError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
         # Fail closed on outage: NEVER mark unverified user as verified when Discord API fails!
+        if not await _discord_snapshot_current(db, driver):
+            return changed
+        driver.discord_server_member_verified = False
+        driver.discord_membership_issue = "unavailable"
         state.status = "degraded"
         state.last_error = str(exc)
         state.consecutive_failures = (state.consecutive_failures or 0) + 1
@@ -429,7 +462,7 @@ async def verify_driver_membership_and_sync_roles(
             "is_server_member": False,
             "roles_assigned": [],
             "roles_skipped": [],
-            "message": f"Discord verification temporarily unavailable ({exc}). Failing closed for safety.",
+            "message": "Discord verification is temporarily unavailable. Please try again later.",
         }
     finally:
         if own_client:
@@ -622,7 +655,9 @@ async def sync_sim_shepherds_from_discord(
 
     linked_drivers = (
         await db.execute(
-            select(DriverProfile).where(DriverProfile.discord_user_id.is_not(None)).limit(250)
+            select(DriverProfile).where(DriverProfile.discord_user_id.is_not(None))
+            .order_by(DriverProfile.discord_server_verified_at.asc().nullsfirst(), DriverProfile.id)
+            .limit(250)
         )
     ).scalars().all()
 
@@ -635,6 +670,7 @@ async def sync_sim_shepherds_from_discord(
     errors = 0
 
     try:
+        observations: list[tuple[DriverProfile, str, httpx.Response | None]] = []
         for drv in linked_drivers:
             uid = (drv.discord_user_id or "").strip()
             if not SNOWFLAKE_RE.match(uid):
@@ -646,12 +682,19 @@ async def sync_sim_shepherds_from_discord(
                     headers=headers,
                 )
             except httpx.HTTPError:
-                errors += 1
+                res = None
+            observations.append((drv, uid, res))
+
+        # Acquire row locks only after network I/O, in a consistent order.
+        for drv, uid, res in sorted(observations, key=lambda item: item[0].id):
+            if not await _discord_snapshot_current(db, drv):
+                unchanged += 1
                 continue
 
-            if res.status_code == 404:
+            if res is not None and res.status_code == 404:
                 # Left server -> revoke guild verification & Sim Shepherds roster status cleanly
                 drv.discord_server_member_verified = False
+                drv.discord_membership_issue = "not_in_server"
                 drv.discord_server_verified_at = None
                 if drv.is_sim_shepherd:
                     drv.is_sim_shepherd = False
@@ -660,13 +703,24 @@ async def sync_sim_shepherds_from_discord(
                     unchanged += 1
                 continue
 
-            if res.status_code != 200:
+            if res is None or res.status_code != 200:
+                drv.discord_server_member_verified = False
+                drv.discord_membership_issue = "unavailable"
                 errors += 1
                 continue
 
-            member = res.json()
-            roles = set(member.get("roles") or [])
+            try:
+                member = res.json()
+                if str((member.get("user") or {}).get("id", "")) != uid:
+                    raise ValueError("Discord member mismatch")
+                roles = set(member.get("roles") or [])
+            except (ValueError, AttributeError, TypeError):
+                drv.discord_server_member_verified = False
+                drv.discord_membership_issue = "unavailable"
+                errors += 1
+                continue
             drv.discord_server_member_verified = True
+            drv.discord_membership_issue = ""
             drv.discord_server_verified_at = now
             has_ss_role = ss_role_id in roles and drv.approval_status == "approved"
 

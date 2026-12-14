@@ -120,7 +120,7 @@ async def test_discord_bot_guild_verification_role_hierarchy_duplicates_and_staf
         if url.endswith("/guilds/900000000000000001/members/600000000000000001"):
             if not member_present:
                 return httpx.Response(404, json={"message": "Unknown Member"})
-            return httpx.Response(200, json={"roles": list(member_roles)})
+            return httpx.Response(200, json={"user": {"id": "600000000000000001"}, "roles": list(member_roles)})
         return httpx.Response(404)
 
     async with AsyncSessionLocal() as db:
@@ -366,6 +366,7 @@ async def test_discord_community_stats_and_sim_shepherds_sync():
 
     has_ss_role = True
     is_guild_member = True
+    bot_unavailable = False
 
     def mock_discord(req: httpx.Request) -> httpx.Response:
         path = req.url.path
@@ -380,11 +381,13 @@ async def test_discord_community_stats_and_sim_shepherds_sync():
                 },
             )
         if "/members/600000000000000099" in path:
+            if bot_unavailable:
+                return httpx.Response(503)
             if not is_guild_member:
                 return httpx.Response(404)
             return httpx.Response(
                 200,
-                json={"roles": ["700000000000000077"] if has_ss_role else []},
+                json={"user": {"id": "600000000000000099"}, "roles": ["700000000000000077"] if has_ss_role else []},
             )
         return httpx.Response(503, json={"message": "unavailable"})
 
@@ -423,6 +426,12 @@ async def test_discord_community_stats_and_sim_shepherds_sync():
                     assert drv_row.is_sim_shepherd is False
                     assert drv_row.discord_server_member_verified is True
 
+                    bot_unavailable = True
+                    await sync_sim_shepherds_from_discord(db, client=mock_http)
+                    await db.refresh(drv_row)
+                    assert drv_row.discord_server_member_verified is False
+                    assert drv_row.discord_membership_issue == "unavailable"
+                    bot_unavailable = False
                     is_guild_member = False
                     res_left = await sync_sim_shepherds_from_discord(db, client=mock_http)
                     assert res_left["status"] == "synced"

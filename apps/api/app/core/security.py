@@ -43,6 +43,8 @@ def create_access_token(
     subject: str,
     role: str,
     expires_delta: Optional[timedelta] = None,
+    *,
+    session_version: int = 0,
 ) -> str:
     settings = get_settings()
     expire = datetime.now(timezone.utc) + (
@@ -52,6 +54,7 @@ def create_access_token(
         "sub": subject,
         "role": role,
         "type": "session",
+        "version": session_version,
         "exp": expire,
         "iat": datetime.now(timezone.utc),
     }
@@ -94,18 +97,22 @@ def verify_signed_state_token(
             payload.get("purpose") == expected_purpose
             and secrets.compare_digest(str(payload.get("nonce", "")), expected_nonce)
         )
-    except PyJWTError:
+    except (PyJWTError, TypeError):
         return False
 
 
 def decode_access_token(token: str) -> dict[str, Any]:
     settings = get_settings()
     try:
-        return jwt.decode(
+        payload = jwt.decode(
             token,
             settings.jwt_secret_key,
             algorithms=[settings.jwt_algorithm],
+            options={"require": ["exp", "sub", "type"]},
         )
+        if payload["type"] != "session":
+            raise PyJWTError("Expected a session token.")
+        return payload
     except PyJWTError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -166,7 +173,7 @@ async def get_optional_current_user(
         return None
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or user.session_version != payload.get("version", 0):
         return None
     return user
 
@@ -195,7 +202,7 @@ async def get_current_user(
 
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or user.session_version != payload.get("version", 0):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account unavailable or deactivated.",
@@ -203,13 +210,29 @@ async def get_current_user(
     return user
 
 
+# Role checks remain the ceiling. Invited staff also need an explicit module grant.
+_MODULE_GRANTS = {
+    "cms": "cms:edit", "homepage-banner": "cms:edit", "media": "media:manage",
+    "drivers": "drivers:moderate", "team-requests": "drivers:moderate",
+    "partners": "directories:manage", "collaborators": "directories:manage",
+    "sponsors": "directories:manage", "racing": "racing:manage", "news": "news:manage",
+    "pit-stop": "pit_shop:manage", "email": "email:manage", "enquiries": "enquiries:manage",
+    "social": "social:moderate", "users": "drivers:moderate", "integrations": "integrations:manage",
+}
+
+
 def require_roles(*allowed_roles: str):
-    async def _guard(user=Depends(get_current_user)):
+    async def _guard(request: Request, user=Depends(get_current_user)):
         if user.role not in allowed_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Insufficient permissions for this administrative operation.",
             )
+        if user.role != "owner" and (user.invited_by_user_id or user.permissions_json):
+            path = request.url.path.removeprefix("/api/v1/").removeprefix("admin/")
+            grant = _MODULE_GRANTS.get(path.split("/")[0])
+            if not grant or grant not in (user.permissions_json or []):
+                raise HTTPException(status_code=403, detail="This staff account lacks the module permission.")
         return user
 
     return _guard

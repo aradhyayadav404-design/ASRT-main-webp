@@ -8,7 +8,8 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.access_policy import (
@@ -37,6 +38,7 @@ from app.services.steam import (
     SteamAuthError,
     build_steam_openid_redirect_url,
     fetch_steam_public_profile,
+    steam_reconnect_hash,
     verify_steam_openid_callback,
 )
 
@@ -77,11 +79,16 @@ async def _find_or_create_steam_driver(
     """
     now = datetime.now(timezone.utc)
     existing_res = await db.execute(
-        select(DriverProfile).where(DriverProfile.steam_id_64 == steam_id_64)
+        select(DriverProfile).where(or_(
+            DriverProfile.steam_id_64 == steam_id_64,
+            DriverProfile.steam_reconnect_hash == steam_reconnect_hash(steam_id_64),
+        )).with_for_update()
     )
     driver = existing_res.scalar_one_or_none()
 
     if driver is not None:
+        driver.steam_id_64 = steam_id_64
+        driver.steam_reconnect_hash = None
         # Recognise existing account & refresh permitted Steam public fields without overwriting user edits
         driver.steam_verified_at = now
         driver.steam_profile_url = profile_url or driver.steam_profile_url
@@ -167,8 +174,7 @@ async def _find_or_create_steam_driver(
             title="Welcome to ASRT — Complete Your Driver Profile",
             message=(
                 "Your Steam account ownership has been verified. Complete your driver onboarding "
-                "wizard whenever you are ready to select simulators, configure privacy controls, "
-                "and apply for public grid listing."
+                "to check your Steam library, choose your privacy settings and apply for a grid listing."
             ),
             link_href="/drivers/onboarding",
         )
@@ -222,6 +228,7 @@ async def owner_login(
     user = result.scalar_one_or_none()
     if (
         user is None
+        or user.role not in ("owner", "admin", "editor", "steward")
         or not user.password_hash
         or not verify_password(payload.password, user.password_hash)
         or not user.is_active
@@ -234,7 +241,7 @@ async def owner_login(
     user.last_login_at = datetime.now(timezone.utc)
     await db.commit()
 
-    token = create_access_token(subject=user.id, role=user.role)
+    token = create_access_token(subject=user.id, role=user.role, session_version=user.session_version)
     set_session_cookie(response, token)
     return TokenResponse(
         access_token=token,
@@ -351,9 +358,12 @@ async def steam_openid_callback(
         )
     except HTTPException:
         return _error_redirect("error", "account_deactivated")
+    except IntegrityError:
+        await db.rollback()
+        return _error_redirect("error", "account_conflict")
 
     # 5. Issue HttpOnly session cookie & route to Onboarding (new/incomplete) or Driver Portal
-    token = create_access_token(subject=user.id, role=user.role)
+    token = create_access_token(subject=user.id, role=user.role, session_version=user.session_version)
     needs_onboarding = is_new or driver.onboarding_status != "completed"
     target_path = "/drivers/onboarding" if needs_onboarding else "/drivers/portal"
     params = {"welcome": "1"} if needs_onboarding else {}
@@ -403,6 +413,8 @@ async def get_current_session(
     return {
         "authenticated": True,
         "access_state": ctx.state,
+        "can_preview_directory": ctx.is_staff,
+        "membership_expires_at": discord_membership.expires_at if discord_membership else None,
         "discord_verification_stale": ctx.verification_stale,
         "discord_invite_url": discord_invite_url,
         "pit_shop_public_enabled": pit_shop_public_enabled,
@@ -410,6 +422,7 @@ async def get_current_session(
             "id": user.id,
             "display_name": user.display_name,
             "role": user.role,
+            "permissions": user.permissions_json or [],
             "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
         },
         "driver": (
@@ -437,9 +450,20 @@ async def get_current_session(
 
 
 @router.post("/logout")
-async def logout(response: Response):
+async def logout(
+    response: Response,
+    user: User | None = Depends(get_optional_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if user:
+        # HTTP and WebSocket clients check this generation against the database.
+        await db.execute(
+            update(User).where(User.id == user.id, User.session_version == user.session_version)
+            .values(session_version=User.session_version + 1)
+        )
+        await db.commit()
     clear_session_cookie(response)
-    return {"status": "logged_out", "message": "Your ASRT session has been signed out."}
+    return {"status": "logged_out", "message": "Signed out of ASRT on all devices."}
 
 
 DISCORD_STATE_COOKIE_NAME = "asrt_discord_state"
@@ -448,6 +472,7 @@ DISCORD_STATE_COOKIE_NAME = "asrt_discord_state"
 @router.get("/discord/login")
 async def discord_oauth_link_start(
     user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Starts official Discord OAuth2 account linking (identify scope ONLY) for a Steam-authenticated driver.
@@ -462,6 +487,9 @@ async def discord_oauth_link_start(
                 "are not configured in .env yet."
             ),
         )
+    driver = await db.scalar(select(DriverProfile).where(DriverProfile.user_id == user.id))
+    if driver is None or not is_steam_identity_verified(driver):
+        raise HTTPException(status_code=403, detail="Sign in with Steam before connecting Discord.")
     nonce, signed_state = create_signed_state_token(f"discord_link:{user.id}", ttl_seconds=600)
     auth_url = "https://discord.com/api/oauth2/authorize?" + urlencode(
         {
@@ -533,6 +561,8 @@ async def discord_oauth_link_callback(
             if tok_res.status_code != 200:
                 return _portal_redirect("token_failed")
             access_tok = tok_res.json().get("access_token")
+            if not isinstance(access_tok, str) or not access_tok:
+                return _portal_redirect("token_failed")
             me_res = await client.get(
                 "https://discord.com/api/v10/users/@me",
                 headers={"Authorization": f"Bearer {access_tok}"},
@@ -540,9 +570,11 @@ async def discord_oauth_link_callback(
             if me_res.status_code != 200:
                 return _portal_redirect("profile_failed")
             duser = me_res.json()
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError, AttributeError):
         return _portal_redirect("network_error")
 
+    if not isinstance(duser, dict):
+        return _portal_redirect("invalid_profile")
     discord_uid = str(duser.get("id", "")).strip()
     discord_uname = str(duser.get("username", "")).strip()
     avatar_hash = duser.get("avatar")
@@ -551,7 +583,7 @@ async def discord_oauth_link_callback(
         if (discord_uid and avatar_hash)
         else ""
     )
-    if not discord_uid:
+    if not re.fullmatch(r"[0-9]{17,20}", discord_uid) or not discord_uname or len(discord_uname) > 120:
         return _portal_redirect("invalid_profile")
 
     # Prevent account-linking abuse (same Discord ID on two drivers)
@@ -559,18 +591,20 @@ async def discord_oauth_link_callback(
         await db.execute(
             select(DriverProfile).where(
                 DriverProfile.discord_user_id == discord_uid,
-                DriverProfile.user_id != user.id,
+                or_(DriverProfile.user_id != user.id, DriverProfile.user_id.is_(None)),
             )
         )
     ).scalar_one_or_none()
     if conflict is not None:
         return _portal_redirect("already_linked_elsewhere")
 
-    driver = (
-        await db.execute(select(DriverProfile).where(DriverProfile.user_id == user.id))
-    ).scalar_one_or_none()
+    driver = await db.scalar(select(DriverProfile).where(DriverProfile.user_id == user.id).with_for_update())
     if driver is None:
         return _portal_redirect("no_driver_profile")
+    if not is_steam_identity_verified(driver):
+        return _portal_redirect("steam_required")
+    if driver.discord_user_id and driver.discord_user_id != discord_uid:
+        return _portal_redirect("unlink_first")
 
     driver.discord_user_id = discord_uid
     driver.discord_username = discord_uname
@@ -578,8 +612,13 @@ async def discord_oauth_link_callback(
     driver.discord_linked_at = datetime.now(timezone.utc)
     # Linking Discord alone is NEVER proof of ASRT Discord server membership!
     driver.discord_server_member_verified = False
+    driver.discord_membership_issue = ""
     driver.discord_server_verified_at = None
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        return _portal_redirect("already_linked_elsewhere")
     return _portal_redirect("linked")
 
 
@@ -648,7 +687,7 @@ async def create_simulated_local_test_session(
         country_code="",
         import_source="simulated_local_test",
     )
-    token = create_access_token(subject=user.id, role=user.role)
+    token = create_access_token(subject=user.id, role=user.role, session_version=user.session_version)
     set_session_cookie(response, token, settings)
     return {
         "authenticated": True,
@@ -703,7 +742,7 @@ async def create_simulated_local_owner_session(
     await db.commit()
     await db.refresh(owner)
 
-    token = create_access_token(subject=owner.id, role=owner.role)
+    token = create_access_token(subject=owner.id, role=owner.role, session_version=owner.session_version)
     set_session_cookie(response, token, settings)
     return {
         "authenticated": True,

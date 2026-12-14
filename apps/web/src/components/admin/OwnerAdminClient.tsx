@@ -30,6 +30,9 @@ import {
   Users,
 } from "lucide-react";
 
+import { Members, Operations } from "./Operations";
+import { SiteEditor } from "./SiteEditor";
+import { NotificationCenter } from "./NotificationCenter";
 import { AdminExtendedModules } from "@/components/admin/AdminExtendedModules";
 import { HomepageBannerManager } from "@/components/admin/HomepageBannerManager";
 import { usePlatformSession } from "@/components/layout/OwnerPreviewContext";
@@ -44,9 +47,13 @@ import {
 } from "@/lib/admin-api";
 import { driverApi } from "@/lib/driver-api";
 import { formatInr } from "@/lib/marketplace-api";
+import { PitShopCatalog } from "@/components/admin/PitShopCatalog";
+import { RetailerFeedSettings } from "@/components/admin/RetailerFeedSettings";
 
 type AdminTab =
   | "overview"
+  | "members"
+  | "notifications"
   | "drivers"
   | "moderation"
   | "directories"
@@ -61,12 +68,14 @@ type AdminTab =
 
 const ADMIN_TABS: { key: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { key: "overview", label: "Overview & Audit", icon: Activity },
+  { key: "members", label: "Members", icon: UserCog },
+  { key: "notifications", label: "Notifications", icon: Mail },
   { key: "drivers", label: "Drivers & Sim Sync", icon: Users },
   { key: "moderation", label: "Social Moderation", icon: ShieldAlert },
   { key: "directories", label: "Partners / Collab / Sponsors", icon: Handshake },
   { key: "racing_news", label: "Events & News", icon: Flag },
   { key: "retailers", label: "ASRT.co Pit Shop Retailers", icon: Store },
-  { key: "matching", label: "Matching & Offers", icon: GitMerge },
+  { key: "matching", label: "Products, Categories & Offers", icon: GitMerge },
   { key: "analytics", label: "Affiliate Analytics", icon: BarChart3 },
   { key: "email", label: "Dual Email System", icon: Mail },
   { key: "media_enquiries", label: "Media, Enquiries & Rollback", icon: ImageIcon },
@@ -74,37 +83,44 @@ const ADMIN_TABS: { key: AdminTab; label: string; icon: React.ComponentType<{ cl
   { key: "staff_system", label: "Staff, ARC & Health", icon: UserCog },
 ];
 
-const SAMPLE_FEED_JSON = JSON.stringify(
-  [
-    {
-      external_product_id: "MOZA-R5-BUNDLE-01",
-      retailer_title: "MOZA R5 Direct Drive Bundle",
-      brand: "MOZA",
-      model: "R5",
-      variant: "ES Wheel + SR-P Lite Pedals Bundle",
-      category: "bundle",
-      price_inr: 49999,
-      mrp_inr: 54999,
-      availability_status: "in_stock",
-      retailer_product_url: "https://example-indian-retailer.in/products/moza-r5-bundle",
-    },
-  ],
-  null,
-  2
-);
-
 function formatUtcTimestamp(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
 
+type Staff = { display_name: string; role: string; permissions?: string[] };
+function visibleTabs(user: Staff | null) {
+  const permissions = user?.permissions || [];
+  if (user?.role === "owner") return ADMIN_TABS;
+  const admin = user?.role === "admin";
+  const steward = admin || user?.role === "steward";
+  const editor = admin || user?.role === "editor";
+  return ADMIN_TABS.filter(({key}) => {
+    switch (key) {
+      case "drivers": return steward && permissions.includes("drivers:moderate");
+      case "moderation": return admin && permissions.includes("social:moderate");
+      case "directories": return editor && permissions.includes("directories:manage");
+      case "racing_news": return (steward && permissions.includes("racing:manage")) ||
+                               (editor && permissions.includes("news:manage"));
+      case "matching": case "analytics": case "retailers": return admin && permissions.includes("pit_shop:manage");
+      case "media_enquiries": return (editor && permissions.includes("media:manage")) ||
+        (admin && permissions.includes("enquiries:manage")) || (admin && permissions.includes("cms:edit"));
+      default: return false;
+    }
+  });
+}
+
 export function OwnerAdminClient() {
   const router = useRouter();
   const { refreshSession } = usePlatformSession();
-  const [tab, setTab] = useState<AdminTab>("overview");
+  const [selected, setTab] = useState<AdminTab>("overview");
+  const [refreshCount, setRefreshCount] = useState(0);
   const [checkingAuth, setCheckingAuth] = useState(true);
-  const [adminUser, setAdminUser] = useState<{ display_name: string; role: string } | null>(null);
+  const [adminUser, setAdminUser] = useState<Staff | null>(null);
+  const tabs = visibleTabs(adminUser);
+  const tab = tabs.find(t => t.key === selected)?.key ?? tabs[0]?.key;
+  const owner = adminUser?.role === "owner";
   const [localDevHelpersEnabled, setLocalDevHelpersEnabled] = useState(false);
   const [toast, setToast] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
@@ -158,10 +174,13 @@ export function OwnerAdminClient() {
   const [feedAdapter, setFeedAdapter] = useState<"json_feed" | "csv_feed" | "xml_feed" | "manual">(
     "json_feed"
   );
-  const [affTemplate, setAffTemplate] = useState("");
-  const [apiKeyInput, setApiKeyInput] = useState("");
-  const [feedRaw, setFeedRaw] = useState(SAMPLE_FEED_JSON);
-  const [feedAutoPublish, setFeedAutoPublish] = useState(true);
+  const [feedRaw, setFeedRaw] = useState("");
+  const [feedAutoPublish, setFeedAutoPublish] = useState(false);
+  useEffect(() => {
+    setFeedRaw("");
+    setFeedAutoPublish(false);
+    setPreviewResult(null);
+  }, [selectedRetailerId]);
   const [previewResult, setPreviewResult] = useState<
     { external_product_id: string; retailer_title: string; price_inr: number; decision: string; reason: string; is_affiliate_approved: boolean }[] | null
   >(null);
@@ -175,72 +194,44 @@ export function OwnerAdminClient() {
   const [commRef, setCommRef] = useState("");
 
   // CMS quick state + Global Visibility & Discord Invite controls
-  const [cmsBrandTagline, setCmsBrandTagline] = useState("");
   const [pitShopPublicEnabled, setPitShopPublicEnabled] = useState(true);
   const [discordInviteInput, setDiscordInviteInput] = useState("");
-  const [cmsSections, setCmsSections] = useState<
-    { id: string; section_key: string; title: string; is_visible: boolean }[]
-  >([]);
-
-  const notify = (type: "ok" | "err", text: string) => setToast({ type, text });
+  const notify = useCallback((type: "ok" | "err", text: string) => setToast({ type, text }), []);
 
   const loadAllAdminData = useCallback(async () => {
     try {
-      const [
-        logs,
-        drvList,
-        sJobs,
-        tReqs,
-        repList,
-        prosp,
-        retList,
-        impJobs,
-        matchRevs,
-        offList,
-        anl,
-        commReps,
-        homeCms,
-      ] = await Promise.all([
-        adminApi.listAuditLogs(),
-        adminApi.listDrivers(),
-        adminApi.listDriverSyncJobs(),
-        adminApi.listTeamRequests(),
-        adminApi.listSocialReports(),
-        adminApi.listProspects(),
-        adminApi.listRetailers(),
-        adminApi.listImportJobs(),
-        adminApi.listMatchingReviews("pending"),
-        adminApi.listOffers(staleOnly),
-        adminApi.getAnalytics(),
-        adminApi.listCommissionReports(),
-        adminApi.getHomePageCms(),
-      ]);
-      setAuditLogs(logs);
-      setDrivers(drvList);
-      setSyncJobs(sJobs);
-      setTeamRequests(tReqs);
-      setReports(repList);
-      setProspects(prosp.prospects);
-      setRetailers(retList);
-      setSelectedRetailerId((prev) => prev || retList[0]?.id || "");
-      setCommRetailerId((prev) => prev || retList[0]?.id || "");
-      setImportJobs(impJobs);
-      setReviews(matchRevs);
-      setOffers(offList);
-      setAnalytics(anl);
-      setCommissionReports(commReps);
-      const brandObj = (homeCms.brand || {}) as Record<string, unknown>;
-      setCmsBrandTagline(String(brandObj.tagline || ""));
-      setPitShopPublicEnabled(brandObj.pit_shop_public_enabled !== false);
-      setDiscordInviteInput(String(brandObj.discord_invite_url || ""));
-      const pageObj = (homeCms.page || {}) as {
-        sections?: { id: string; section_key: string; title: string; is_visible: boolean }[];
-      };
-      setCmsSections(pageObj.sections || []);
+      const requests: Promise<unknown>[] = [];
+      if (tab === "overview") {
+        requests.push(adminApi.listAuditLogs().then(setAuditLogs));
+        requests.push(adminApi.getHomePageCms().then(home => {
+          const brand = home.brand as Record<string, unknown>;
+          setPitShopPublicEnabled(brand.pit_shop_public_enabled !== false);
+          setDiscordInviteInput(String(brand.discord_invite_url || ""));
+        }));
+      }
+      if (tab === "drivers") {
+        requests.push(adminApi.listDrivers().then(setDrivers), adminApi.listTeamRequests().then(setTeamRequests));
+        if (adminUser?.role !== "steward") requests.push(adminApi.listDriverSyncJobs().then(setSyncJobs));
+      }
+      if (tab === "moderation") requests.push(adminApi.listSocialReports().then(setReports));
+      if (tab === "retailers" || tab === "matching" || tab === "analytics") {
+        requests.push(adminApi.listRetailers().then(retailers => {
+          setRetailers(retailers);
+          setSelectedRetailerId(prev => prev || retailers[0]?.id || "");
+          setCommRetailerId(prev => prev || retailers[0]?.id || "");
+        }));
+        if (tab === "retailers") requests.push(adminApi.listProspects().then(p => setProspects(p.prospects)),
+          adminApi.listImportJobs().then(setImportJobs));
+        if (tab === "matching") requests.push(adminApi.listMatchingReviews("pending").then(setReviews),
+          adminApi.listOffers(staleOnly).then(setOffers));
+        if (tab === "analytics") requests.push(adminApi.getAnalytics().then(setAnalytics),
+          adminApi.listCommissionReports().then(setCommissionReports));
+      }
+      await Promise.all(requests);
     } catch (err) {
       notify("err", err instanceof Error ? err.message : "Failed to load admin data.");
     }
-  }, [staleOnly]);
+  }, [staleOnly, adminUser, tab, notify]);
 
   useEffect(() => {
     driverApi
@@ -250,8 +241,8 @@ export function OwnerAdminClient() {
     driverApi
       .getSession()
       .then((s) => {
-        if (s.authenticated && s.user && (s.user.role === "owner" || s.user.role === "admin")) {
-          setAdminUser({ display_name: s.user.display_name, role: s.user.role });
+        if (s.authenticated && s.user && ["owner","admin","editor","steward"].includes(s.user.role)) {
+          setAdminUser(s.user);
         }
       })
       .catch(() => setAdminUser(null))
@@ -269,7 +260,10 @@ export function OwnerAdminClient() {
     setLoginBusy(true);
     try {
       const res = await adminApi.ownerLogin(email.trim(), password);
-      setAdminUser({ display_name: res.display_name, role: res.role });
+      const session = await driverApi.getSession();
+      if (!session.authenticated || !session.user) throw new Error("Session could not be established.");
+      setPassword("");
+      setAdminUser(session.user);
       await refreshSession();
       notify("ok", `Signed in as ${res.display_name} (${res.role}).`);
     } catch (err) {
@@ -295,8 +289,7 @@ export function OwnerAdminClient() {
 
   async function handleLogout() {
     await driverApi.logout();
-    setAdminUser(null);
-    await refreshSession();
+    window.location.replace("/admin");
   }
 
   if (checkingAuth) {
@@ -323,8 +316,7 @@ export function OwnerAdminClient() {
               ASRT Owner Sign In
             </h1>
             <p className="mt-2 text-xs text-asrt-muted">
-              Role-protected management for Drivers, Simulator Sync, Social Moderation, ASRT Pit
-              Stop Retailers &amp; Feeds, Affiliate Analytics, and Homepage CMS.
+              Manage ASRT members, races, announcements and Pit Shop listings with your staff account.
             </p>
 
             {toast && (
@@ -341,11 +333,11 @@ export function OwnerAdminClient() {
 
             <form onSubmit={handleOwnerLogin} className="mt-6 space-y-4">
               <div>
-                <label className="block font-mono text-[11px] uppercase text-asrt-muted">
+                <label htmlFor="owner-email" className="block font-mono text-[11px] uppercase text-asrt-muted">
                   Owner Email
                 </label>
                 <input
-                  type="email"
+                  id="owner-email" autoComplete="username" type="email"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -353,11 +345,11 @@ export function OwnerAdminClient() {
                 />
               </div>
               <div>
-                <label className="block font-mono text-[11px] uppercase text-asrt-muted">
+                <label htmlFor="owner-password" className="block font-mono text-[11px] uppercase text-asrt-muted">
                   Password
                 </label>
                 <input
-                  type="password"
+                  id="owner-password" autoComplete="current-password" type="password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -413,17 +405,17 @@ export function OwnerAdminClient() {
             </h1>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
-            <button
+            {owner && <button
               type="button"
               onClick={() => setTab("cms")}
               className="inline-flex items-center gap-1.5 border border-asrt-gold/45 bg-asrt-gold/10 px-3 py-2 font-mono text-[11px] uppercase text-asrt-goldLight transition-colors hover:bg-asrt-gold/20 hover:text-white"
             >
               <ImageIcon className="h-3.5 w-3.5" />
               <span>Banner Studio</span>
-            </button>
+            </button>}
             <button
               type="button"
-              onClick={() => loadAllAdminData()}
+              onClick={() => { setRefreshCount(n => n + 1); void loadAllAdminData(); }}
               className="inline-flex items-center gap-1.5 border border-white/15 px-3 py-2 font-mono text-xs uppercase text-asrt-muted hover:border-asrt-gold/50 hover:text-white"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -435,7 +427,7 @@ export function OwnerAdminClient() {
               className="inline-flex items-center gap-1.5 border border-white/15 px-3 py-2 font-mono text-xs uppercase text-asrt-muted hover:border-red-400/50 hover:text-white"
             >
               <LogOut className="h-3.5 w-3.5" />
-              <span>Sign Out</span>
+              <span>Sign out on all devices</span>
             </button>
           </div>
         </div>
@@ -443,7 +435,7 @@ export function OwnerAdminClient() {
         {toast && (
           <div
             role="status"
-            className={`mt-5 flex items-center justify-between border px-4 py-3 text-xs ${
+            className={`sticky top-20 z-40 mt-5 flex items-center justify-between gap-3 border bg-asrt-bg px-4 py-3 text-xs ${
               toast.type === "ok"
                 ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
                 : "border-red-500/40 bg-red-500/10 text-red-200"
@@ -458,7 +450,7 @@ export function OwnerAdminClient() {
 
         {/* Navigation Tabs */}
         <div className="mt-6 flex flex-wrap gap-2">
-          {ADMIN_TABS.map((t) => {
+          {tabs.map((t) => {
             const Icon = t.icon;
             return (
               <button
@@ -479,43 +471,14 @@ export function OwnerAdminClient() {
         </div>
 
         {/* Main Workspace */}
-        <div className="asrt-panel mt-6 p-6 lg:p-8">
+        <div className="asrt-panel studio-workspace mt-6 min-w-0 p-3 sm:p-6 lg:p-8" key={String(tab) + refreshCount}>
+          {!tab && <p>No workspace has been granted to this account. Contact the ASRT owner.</p>}
+          {owner && tab === "members" && <Members onNotify={notify} />}
+          {owner && tab === "notifications" && <NotificationCenter />}
           {/* 1. OVERVIEW & AUDIT LOGS */}
           {tab === "overview" && (
             <div className="space-y-6">
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="border border-white/10 bg-black/40 p-4">
-                  <p className="font-mono text-[10px] uppercase text-asrt-muted">Drivers</p>
-                  <p className="mt-1 font-display text-3xl font-bold text-white">
-                    {drivers.length}
-                  </p>
-                </div>
-                <div className="border border-white/10 bg-black/40 p-4">
-                  <p className="font-mono text-[10px] uppercase text-asrt-muted">
-                    Open Abuse Reports
-                  </p>
-                  <p className="mt-1 font-display text-3xl font-bold text-amber-300">
-                    {reports.filter((r) => r.status === "open").length}
-                  </p>
-                </div>
-                <div className="border border-white/10 bg-black/40 p-4">
-                  <p className="font-mono text-[10px] uppercase text-asrt-muted">
-                    Pit Stop Retailers
-                  </p>
-                  <p className="mt-1 font-display text-3xl font-bold text-white">
-                    {retailers.length}
-                  </p>
-                </div>
-                <div className="border border-white/10 bg-black/40 p-4">
-                  <p className="font-mono text-[10px] uppercase text-asrt-muted">
-                    Pending Match Reviews
-                  </p>
-                  <p className="mt-1 font-display text-3xl font-bold text-asrt-accent">
-                    {reviews.length}
-                  </p>
-                </div>
-              </div>
-
+              <Operations />
               {/* Critical Platform Controls: Global ASRT.co PIT SHOP Visibility & Official Discord Invite URL */}
               <div className="grid gap-4 lg:grid-cols-2">
                 <div className="border border-white/15 bg-black/45 p-5">
@@ -1162,8 +1125,13 @@ export function OwnerAdminClient() {
                     </select>
                   </div>
 
-                  <div className="grid gap-3 sm:grid-cols-3">
+                  {retailers.filter(r => r.id === selectedRetailerId).map(r => (
+                    <RetailerFeedSettings key={r.id} retailer={r} owner={adminUser?.role === "owner"} refresh={loadAllAdminData} onNotify={notify} />
+                  ))}
+                  <div className="grid gap-3 border-t border-white/15 pt-4 sm:grid-cols-3">
+                    <label htmlFor="feed-format" className="self-center text-sm text-white">Manual import format</label>
                     <select
+                      id="feed-format"
                       value={feedAdapter}
                       onChange={(e) =>
                         setFeedAdapter(
@@ -1177,43 +1145,7 @@ export function OwnerAdminClient() {
                       <option value="xml_feed">XML Product Feed</option>
                       <option value="manual">Manual Approved Entry (JSON)</option>
                     </select>
-                    <input
-                      type="text"
-                      value={affTemplate}
-                      onChange={(e) => setAffTemplate(e.target.value)}
-                      placeholder="Affiliate URL Template e.g. {url}?ref=asrt"
-                      className="border border-white/15 bg-black/50 px-3 py-2 text-xs text-white"
-                    />
-                    <input
-                      type="password"
-                      value={apiKeyInput}
-                      onChange={(e) => setApiKeyInput(e.target.value)}
-                      placeholder="Optional API Key (Encrypted at rest, never shown again)"
-                      className="border border-white/15 bg-black/50 px-3 py-2 text-xs text-white"
-                    />
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await adminApi.upsertIntegration(selectedRetailerId, {
-                        adapter_type: feedAdapter,
-                        affiliate_url_template: affTemplate.trim(),
-                        api_credentials: apiKeyInput.trim()
-                          ? { api_key: apiKeyInput.trim() }
-                          : undefined,
-                      });
-                      setApiKeyInput("");
-                      await loadAllAdminData();
-                      notify(
-                        "ok",
-                        "Integration saved. Any API credential was encrypted via Fernet and cleared from view."
-                      );
-                    }}
-                    className="border border-white/20 px-4 py-2 font-mono text-xs uppercase text-white hover:border-asrt-accent"
-                  >
-                    Save Integration &amp; Encrypt Credentials
-                  </button>
 
                   <div>
                     <label className="block font-mono text-[10px] uppercase text-asrt-muted">
@@ -1222,7 +1154,8 @@ export function OwnerAdminClient() {
                     <textarea
                       rows={7}
                       value={feedRaw}
-                      onChange={(e) => setFeedRaw(e.target.value)}
+                      aria-label="Approved retailer feed payload"
+                      onChange={(e) => { setFeedRaw(e.target.value); setPreviewResult(null); }}
                       className="mt-1.5 w-full border border-white/15 bg-black/60 p-3 font-mono text-xs text-white"
                     />
                   </div>
@@ -1235,7 +1168,7 @@ export function OwnerAdminClient() {
                         onChange={(e) => setFeedAutoPublish(e.target.checked)}
                         className="accent-asrt-accent"
                       />
-                      Auto-publish exact matches
+                      Publish new products and exact matches immediately
                     </label>
                     <button
                       type="button"
@@ -1263,6 +1196,7 @@ export function OwnerAdminClient() {
                       type="button"
                       onClick={async () => {
                         try {
+                          if (!window.confirm("Import this feed? Existing offers will update immediately.")) return;
                           const res = await adminApi.executeImport(selectedRetailerId, {
                             adapter_type: feedAdapter,
                             raw_content: feedRaw,
@@ -1316,7 +1250,7 @@ export function OwnerAdminClient() {
                         className="flex flex-wrap justify-between border border-white/10 bg-black/40 px-3 py-2"
                       >
                         <span className="text-white">
-                          {j.retailer_name} ({j.adapter_type})
+                          {j.retailer_name} ({j.adapter_type}) · {j.status}
                         </span>
                         <span className="font-mono text-asrt-muted">
                           Processed {j.items_processed} · +{j.offers_created} new ·{" "}
@@ -1333,6 +1267,7 @@ export function OwnerAdminClient() {
           {/* 5. MATCHING QUEUE & OFFERS */}
           {tab === "matching" && (
             <div className="space-y-8">
+              <PitShopCatalog retailers={retailers} owner={adminUser?.role === "owner"} refresh={loadAllAdminData} onNotify={notify} />
               <div>
                 <h2 className="font-display text-2xl font-bold uppercase text-white">
                   Ambiguous Product Matching Review Queue ({reviews.length})
@@ -1419,7 +1354,7 @@ export function OwnerAdminClient() {
                       onChange={(e) => setStaleOnly(e.target.checked)}
                       className="accent-asrt-accent"
                     />
-                    Stale offers only (&gt;14d)
+                    Unavailable prices only (stale or failed feed)
                   </label>
                 </div>
 
@@ -1648,60 +1583,8 @@ export function OwnerAdminClient() {
                 </p>
               </div>
 
+              <SiteEditor onNotify={notify} />
               <HomepageBannerManager onNotify={notify} />
-
-              <div className="flex flex-wrap gap-3 border border-white/10 bg-black/40 p-4">
-                <input
-                  type="text"
-                  value={cmsBrandTagline}
-                  onChange={(e) => setCmsBrandTagline(e.target.value)}
-                  className="flex-1 border border-white/15 bg-black/50 px-3 py-2 text-sm text-white"
-                  placeholder="ASRT Brand Tagline"
-                />
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await adminApi.updateBrandSettings({ tagline: cmsBrandTagline });
-                    await loadAllAdminData();
-                    notify("ok", "Brand tagline updated.");
-                  }}
-                  className="bg-asrt-accent px-4 py-2 font-mono text-xs font-semibold uppercase text-white"
-                >
-                  Save Brand Tagline
-                </button>
-              </div>
-
-              <div className="space-y-2">
-                {cmsSections.map((sec) => (
-                  <div
-                    key={sec.id}
-                    className="flex items-center justify-between border border-white/10 bg-black/40 px-4 py-3 text-xs"
-                  >
-                    <div>
-                      <p className="font-semibold text-white">{sec.title}</p>
-                      <p className="font-mono text-[10px] text-asrt-muted">{sec.section_key}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await adminApi.updateCmsSection(sec.id, { is_visible: !sec.is_visible });
-                        await loadAllAdminData();
-                        notify(
-                          "ok",
-                          `Section '${sec.title}' is now ${!sec.is_visible ? "visible" : "hidden"}.`
-                        );
-                      }}
-                      className={`border px-3 py-1 font-mono text-[10px] uppercase ${
-                        sec.is_visible
-                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                          : "border-white/15 text-asrt-muted"
-                      }`}
-                    >
-                      {sec.is_visible ? "Visible" : "Hidden"}
-                    </button>
-                  </div>
-                ))}
-              </div>
             </div>
           )}
 
@@ -1711,7 +1594,9 @@ export function OwnerAdminClient() {
             tab === "email" ||
             tab === "media_enquiries" ||
             tab === "staff_system") && (
-            <AdminExtendedModules section={tab} onNotify={notify} />
+            <AdminExtendedModules section={tab} owner={owner} permissions={(adminUser.permissions || []).filter(grant =>
+              adminUser.role === "admin" || (adminUser.role === "steward" ? ["racing:manage", "drivers:moderate"] :
+              ["directories:manage", "news:manage", "media:manage"]).includes(grant))} onNotify={notify} />
           )}
         </div>
       </div>

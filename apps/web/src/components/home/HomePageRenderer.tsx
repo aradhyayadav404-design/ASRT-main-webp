@@ -5,6 +5,7 @@ import React from "react";
 import { motion } from "framer-motion";
 import { ArrowRight, ArrowUpRight, Calendar, Newspaper, ShieldCheck } from "lucide-react";
 
+import { resolveMediaUrl } from "@/lib/api";
 import { HeroSection } from "@/components/home/HeroSection";
 import { EmailUpdatesSection } from "@/components/home/EmailUpdatesSection";
 import { DiscordLogo } from "@/components/ui/BrandLogos";
@@ -71,7 +72,11 @@ const SIM_TITLES = [
  */
 export function HomePageRenderer({ payload }: HomePageRendererProps) {
   const pitShopPublicEnabled = payload.brand.pit_shop_public_enabled !== false;
-  const featuredPitShop = pitShopPublicEnabled && payload.verified_stats.pit_shop_has_current_offers === true;
+  const settings = payload.page.sections.find(s => s.section_key === "hero")?.content_json ?? {};
+  const cards = payload.page.sections.find(s => s.section_key === "asrt_intro")?.content_json ?? {};
+  const field = (key:string, fallback:string) => typeof cards[key] === "string" && cards[key] ? cards[key] : fallback;
+  const enabled = (key:string) => payload.page.sections.find(s => s.section_key === key)?.is_visible !== false;
+  const featuredPitShop = pitShopPublicEnabled && enabled("pit_stop_preview") && payload.verified_stats.pit_shop_has_current_offers === true;
 
   const visibleSections = [...payload.page.sections]
     .filter((s) => s.is_visible && (pitShopPublicEnabled || s.section_type !== "pit_stop_preview"))
@@ -91,6 +96,7 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
     vision?: string;
   };
   const simContent = (simShepherdsSection?.content_json || {}) as {
+    team_visual_url?: string;
     description?: string;
   };
   const commContent = (communitySection?.content_json || {}) as {
@@ -104,14 +110,15 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
       discordInviteUrl
     );
 
-  const hasLiveHighlights =
-    payload.upcoming_events.length > 0 || payload.latest_news.length > 0;
+  const events = enabled("racing_highlights") ? payload.upcoming_events : [];
+  const articles = enabled("latest_news") ? payload.latest_news : [];
+  const hasLiveHighlights = events.length > 0 || articles.length > 0;
 
   return (
     <div className="bg-[#07080A]">
       {/* 1. Full-Bleed GT3 + Driver Hero */}
       {heroSection && (
-        <HeroSection section={heroSection} brand={payload.brand} />
+        <HeroSection section={heroSection} brand={payload.brand} activeMembers={payload.verified_stats.verified_active_members} />
       )}
 
       {/* 2. Concise Organisation Introduction */}
@@ -166,7 +173,7 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
       )}
 
       {/* 3. Explore ASRT — Unique Visual Gateways to Dedicated Pages */}
-      <section
+      {settings.destinations !== false && <section
         id="explore-asrt"
         aria-label="Explore ASRT Destinations"
         className="border-b border-white/[0.07] bg-[#07080A] py-20 lg:py-24"
@@ -192,188 +199,45 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
             viewport={{ once: true, amount: 0.08 }}
             className="grid gap-5 md:grid-cols-6"
           >
-            {/* 01 · Drivers */}
-            <motion.div variants={staggerItem} className="md:col-span-3">
-              <Link
-                href="/drivers"
-                className="asrt-media-card group flex min-h-[290px] flex-col justify-between bg-[#0E1117] p-7"
-              >
-                <img
-                  src="/images/asrt-drivers-pack.jpg"
-                  alt=""
-                  aria-hidden="true"
-                  className="asrt-media-img absolute inset-0 h-full w-full object-cover object-center"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-[#07080A] via-[#07080A]/52 to-[#07080A]/20" />
-                <div className="relative z-10 flex items-center justify-between">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-asrt-goldLight">
-                    01 · Drivers
-                  </span>
-                  <ArrowUpRight className="h-4 w-4 text-white/65 transition-all group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-asrt-goldLight" />
-                </div>
-                <div className="relative z-10">
-                  <h3 className="font-display text-3xl font-bold uppercase text-white sm:text-4xl">
-                    Drivers
-                  </h3>
-                  <p className="mt-2 max-w-md text-xs leading-relaxed text-white/80">
-                    Connected verified driver profiles and independent simulator directories across
-                    ACC, LMU, iRacing, and Assetto Corsa.
-                  </p>
-                </div>
-              </Link>
-            </motion.div>
-
-            {/* 02 · ASRT Network (Real Sim-Racing Esports Arena Photography) */}
-            <motion.div variants={staggerItem} className="md:col-span-3">
-              <Link
-                href="/contact#discord"
-                className="asrt-media-card group flex min-h-[290px] flex-col justify-between bg-[#0E1117] p-7"
-              >
-                <img
-                  src="/images/asrt-network-esports.jpg"
-                  alt=""
-                  aria-hidden="true"
-                  className="asrt-media-img absolute inset-0 h-full w-full object-cover object-[50%_78%]"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-[#07080A] via-[#07080A]/58 to-[#07080A]/25" />
-                <div className="relative z-10 flex items-center justify-between">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-asrt-goldLight">
-                    02 · Community
-                  </span>
-                  <ArrowUpRight className="h-4 w-4 text-white/65 transition-all group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-asrt-goldLight" />
-                </div>
-                <div className="relative z-10">
-                  <h3 className="font-display text-3xl font-bold uppercase text-white sm:text-4xl">
-                    ASRT Network
-                  </h3>
-                  <p className="mt-2 max-w-md text-xs leading-relaxed text-white/80">
-                    Live Discord paddock, driver friends, private messaging, and verified community
-                    membership uniting Indian and international racers.
-                  </p>
-                </div>
-              </Link>
-            </motion.div>
-
-            {/* 03 · Sim Shepherds */}
-            <motion.div
-              variants={staggerItem}
-              className={pitShopPublicEnabled ? "md:col-span-2" : "md:col-span-2"}
-            >
-              <Link
-                href="/sim-shepherds"
-                className="asrt-media-card group flex min-h-[260px] flex-col justify-between bg-[#0E1117] p-7"
-              >
-                <img
-                  src="/images/asrt-sim-shepherds.jpg"
-                  alt=""
-                  aria-hidden="true"
-                  className="asrt-media-img absolute inset-0 h-full w-full object-cover object-center"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-[#07080A] via-[#07080A]/56 to-[#07080A]/20" />
-                <div className="relative z-10 flex items-center justify-between">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-asrt-goldLight">
-                    03 · Division
-                  </span>
-                  <ArrowUpRight className="h-4 w-4 text-white/65 transition-all group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-asrt-goldLight" />
-                </div>
-                <div className="relative z-10">
-                  <h3 className="font-display text-3xl font-bold uppercase text-white">
-                    Sim Shepherds
-                  </h3>
-                  <p className="mt-2 text-xs leading-relaxed text-white/80">
-                    ASRT&apos;s Official Competitive Division for endurance and GT competition.
-                  </p>
-                </div>
-              </Link>
-            </motion.div>
-
-            {/* 04 · Racing & Events */}
-            <motion.div variants={staggerItem} className="md:col-span-2">
-              <Link
-                href="/racing"
-                className="asrt-media-card group flex min-h-[260px] flex-col justify-between bg-[#0E1117] p-7"
-              >
-                <img
-                  src="/images/asrt-racing-grid.jpg"
-                  alt=""
-                  aria-hidden="true"
-                  className="asrt-media-img absolute inset-0 h-full w-full object-cover object-center"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-[#07080A] via-[#07080A]/56 to-[#07080A]/20" />
-                <div className="relative z-10 flex items-center justify-between">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-asrt-goldLight">
-                    04 · Track
-                  </span>
-                  <ArrowUpRight className="h-4 w-4 text-white/65 transition-all group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-asrt-goldLight" />
-                </div>
-                <div className="relative z-10">
-                  <h3 className="font-display text-3xl font-bold uppercase text-white">
-                    Racing &amp; Events
-                  </h3>
-                  <p className="mt-2 text-xs leading-relaxed text-white/80">
-                    Official calendars, race briefings, grid registrations, and verified results.
-                  </p>
-                </div>
-              </Link>
-            </motion.div>
-
-            {/* 05 · Pit Shop or Partners */}
-            <motion.div variants={staggerItem} className="md:col-span-2">
-              {featuredPitShop ? (
-                <Link
-                  href="/pit-shop"
-                  className="asrt-media-card group flex min-h-[260px] flex-col justify-between bg-[#0E1117] p-7"
-                >
-                  <img
-                    src="/images/pitshop-hardware-real.jpg"
-                    alt=""
-                    aria-hidden="true"
-                    className="asrt-media-img absolute inset-0 h-full w-full object-cover object-center"
-                  />
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#07080A] via-[#07080A]/60 to-[#07080A]/24" />
+            {[
+              {key:"drivers", title:"Drivers", tag:"Drivers", href:"/drivers", image:"asrt-drivers-pack.jpg",
+                summary:"Browse verified driver profiles across ACC, LMU, iRacing and Assetto Corsa."},
+              {key:"network", title:"ASRT Network", tag:"Community", href:hasDiscordInvite ? discordInviteUrl : "/drivers/portal",
+                image:"asrt-network-esports.jpg", summary:"Meet other racers in the Discord paddock, make friends and chat with verified members."},
+              {key:"team", title:"Sim Shepherds", tag:"Division", href:"/sim-shepherds", image:"asrt-sim-shepherds.jpg",
+                summary:"ASRT’s competitive division for endurance and GT racing."},
+              {key:"racing", title:"Racing & Events", tag:"Track", href:"/racing", image:"asrt-racing-grid.jpg",
+                summary:"Find your next race, read the briefing and join the grid."},
+              featuredPitShop ? {key:"shop",title:"Pit Shop",tag:"Hardware",href:"/pit-shop",image:"pitshop-hardware-real.jpg",
+                summary:"Compare current equipment offers from approved Indian retailers."} :
+                {key:"partners",title:"Partners",tag:"Ecosystem",href:"/partners",image:"",
+                summary:"Meet the organisations supporting ASRT and its racing community."},
+            ].map(({key,title,tag,href,image,summary}, index) => (
+              <motion.div key={key} variants={staggerItem} className={index < 2 ? "md:col-span-3" : "md:col-span-2"}>
+                <Link href={href} target={href.startsWith("https:") ? "_blank" : undefined} rel="noopener noreferrer"
+                  className="asrt-media-card group flex h-full min-h-[260px] flex-col justify-between bg-[#0E1117] p-7">
+                  {image && <img loading="lazy" src={resolveMediaUrl(field(key+"_image","/images/"+image))} alt=""
+                    className="asrt-media-img absolute inset-0 h-full w-full object-cover"
+                    style={{objectPosition:key === "network" ? "50% 78%" : "center"}} />}
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#07080A] via-[#07080A]/55 to-[#07080A]/25" />
                   <div className="relative z-10 flex items-center justify-between">
-                    <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-asrt-goldLight">
-                      05 · Hardware
-                    </span>
-                    <ArrowUpRight className="h-4 w-4 text-white/65 transition-all group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-asrt-goldLight" />
+                    <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-asrt-goldLight">0{index+1} · {tag}</span>
+                    <ArrowUpRight className="h-4 w-4 text-white/70 transition-transform group-hover:-translate-y-1 group-hover:translate-x-1" />
                   </div>
-                  <div className="relative z-10">
-                    <PitShopBrandMark size="nav" className="mb-2" />
-                    <p className="mt-2 text-xs leading-relaxed text-white/80">
-                      Real INR sim-racing hardware price comparison across approved Indian
-                      retailers.
-                    </p>
+                  <div className="relative z-10 mt-8">
+                    {key === "shop" && !cards.shop_label ? <PitShopBrandMark size="nav" /> :
+                      <h3 className="font-display text-3xl font-bold uppercase text-white">{field(key+"_label",title)}</h3>}
+                    <p className="mt-2 max-w-md text-sm leading-relaxed text-white/80">{field(key+"_summary",summary)}</p>
                   </div>
                 </Link>
-              ) : (
-                <Link
-                  href="/partners"
-                  className="asrt-media-card group flex min-h-[260px] flex-col justify-between bg-[#0E1117] p-7"
-                >
-                  <div className="absolute inset-0 bg-gradient-to-br from-asrt-gold/[0.1] via-[#0C0E14] to-[#07080A]" />
-                  <div className="relative z-10 flex items-center justify-between">
-                    <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-asrt-goldLight">
-                      05 · Ecosystem
-                    </span>
-                    <ArrowUpRight className="h-4 w-4 text-white/65 transition-all group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-asrt-goldLight" />
-                  </div>
-                  <div className="relative z-10">
-                    <h3 className="font-display text-3xl font-bold uppercase text-white">
-                      Partners
-                    </h3>
-                    <p className="mt-2 text-xs leading-relaxed text-white/75">
-                      Approved official partners, community collaborators, and sponsors.
-                    </p>
-                  </div>
-                </Link>
-              )}
-            </motion.div>
+              </motion.div>
+            ))}
           </motion.div>
         </div>
-      </section>
+      </section>}
 
       {/* 4. Sim Racing Titles — Official Game Screenshots & Developer Logos */}
-      <section
+      {settings.sim_cards !== false && <section
         id="sim-racing-titles"
         aria-label="Sim Racing Titles"
         className="border-b border-white/[0.07] bg-[#0A0C10] py-20 lg:py-24"
@@ -408,8 +272,8 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
                 >
                   <div className="relative aspect-[16/10] w-full overflow-hidden bg-black">
                     <img
-                      src={sim.image}
-                      alt={`${sim.name} official screenshot`}
+                      src={resolveMediaUrl(field(sim.code.toLowerCase() + "_image",sim.image))}
+                      alt={sim.name}
                       loading="lazy"
                       className="asrt-media-img h-full w-full object-cover object-center"
                     />
@@ -429,9 +293,9 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
                         {sim.discipline}
                       </p>
                       <h3 className="mt-1.5 font-display text-2xl font-bold uppercase text-white transition-colors group-hover:text-asrt-goldLight">
-                        {sim.name}
+                        {field(sim.code.toLowerCase() + "_label",sim.name)}
                       </h3>
-                      <p className="mt-2 text-xs leading-relaxed text-white/65">{sim.summary}</p>
+                      <p className="mt-2 text-xs leading-relaxed text-white/65">{field(sim.code.toLowerCase() + "_summary",sim.summary)}</p>
                     </div>
                     <span className="mt-5 inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.16em] text-white/65 transition-colors group-hover:text-white">
                       <span>Explore Directory</span>
@@ -443,7 +307,7 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
             ))}
           </motion.div>
         </div>
-      </section>
+      </section>}
 
       {/* 5. Concise Sim Shepherds Editorial Feature */}
       {simShepherdsSection && (
@@ -455,7 +319,7 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
           <div className="mx-auto grid max-w-7xl lg:grid-cols-12">
             <div className="asrt-media-card relative min-h-[300px] border-0 lg:col-span-6 lg:min-h-[460px]">
               <img
-                src="/images/asrt-sim-shepherds.jpg"
+                src={resolveMediaUrl(simContent.team_visual_url || "/images/asrt-sim-shepherds.jpg")}
                 alt="Sim Shepherds GT3 Endurance Race Garage"
                 loading="lazy"
                 className="asrt-media-img h-full w-full object-cover"
@@ -516,7 +380,7 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
             </div>
 
             <div className="grid gap-6 md:grid-cols-2">
-              {payload.upcoming_events.slice(0, 2).map((evt) => (
+              {events.slice(0, 2).map((evt) => (
                 <Link
                   key={evt.id}
                   href={`/racing/${evt.slug}`}
@@ -539,7 +403,7 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
                 </Link>
               ))}
 
-              {payload.latest_news.slice(0, 2).map((art) => (
+              {articles.slice(0, 2).map((art) => (
                 <Link
                   key={art.id}
                   href={`/news/${art.slug}`}
@@ -570,7 +434,7 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
       )}
 
       {/* 7. Single Primary Community & Discord Invitation Band */}
-      <section
+      {communitySection && <section
         id="community-invitation"
         aria-label="Join ASRT Community"
         className="relative overflow-hidden bg-[#090B0F] py-20 lg:py-24"
@@ -623,7 +487,7 @@ export function HomePageRenderer({ payload }: HomePageRendererProps) {
             <span>Verified Identities · Authentic Records Only</span>
           </p>
         </div>
-      </section>
+      </section>}
       <EmailUpdatesSection pitShopPublicEnabled={pitShopPublicEnabled} />
     </div>
   );

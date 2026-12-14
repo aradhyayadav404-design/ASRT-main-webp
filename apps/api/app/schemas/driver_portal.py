@@ -56,6 +56,8 @@ class DriverProfileUpdateRequest(BaseModel):
 
 
 class PrivacySettingsUpdateRequest(BaseModel):
+    share_discord_with_members: Optional[bool] = None
+    share_steam_with_members: Optional[bool] = None
     is_public: Optional[bool] = None
     show_country_publicly: Optional[bool] = None
     show_real_name_publicly: Optional[bool] = None
@@ -166,6 +168,8 @@ class DriverProfileSelfOut(BaseModel):
     discord_user_id: Optional[str]
     discord_username: Optional[str]
     discord_linked_at: Optional[datetime]
+    share_discord_with_members: bool
+    share_steam_with_members: bool
     avatar_url: str
     approved_portrait_url: str
     created_at: datetime

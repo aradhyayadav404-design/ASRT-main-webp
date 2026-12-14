@@ -1,9 +1,10 @@
 import { PUBLIC_API_BASE } from "@/lib/api";
 import type { RacingEventEligibility, SitePage } from "@/types/platform";
 
-async function adminRequest<T>(path: string, init?: RequestInit): Promise<T> {
+export async function adminRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${PUBLIC_API_BASE}${path}`, {
     credentials: "include",
+    cache: "no-store",
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -11,9 +12,16 @@ async function adminRequest<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
+  let data;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`Could not read the server response (${res.status}). Please retry.`);
+  }
   if (!res.ok) {
-    throw new Error(data.detail || `Admin request failed (${res.status})`);
+    const detail = data.detail;
+    throw new Error((Array.isArray(detail) ? detail.map(e => e.msg).join(" · ")
+      : typeof detail === "string" ? detail : detail?.message) || `Admin request failed (${res.status})`);
   }
   return data as T;
 }

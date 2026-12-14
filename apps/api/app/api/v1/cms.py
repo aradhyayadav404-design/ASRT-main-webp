@@ -29,6 +29,7 @@ async def _record_page_version(
     user_id: str,
     summary: str,
 ) -> int:
+    await db.flush()
     versions_res = await db.execute(
         select(PageVersion)
         .where(PageVersion.page_id == page_id)
@@ -53,6 +54,7 @@ async def _record_page_version(
             "content_json": s.content_json,
             "style_json": s.style_json,
             "animation_json": s.animation_json,
+            "responsive_json": s.responsive_json,
         }
         for s in all_sections_res.scalars().all()
     ]

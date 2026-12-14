@@ -91,10 +91,33 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
 
   const dropdownRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
+  const menuTrigger = useRef<HTMLButtonElement | null>(null);
+  const drawer = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!drawerOpen || !drawer.current) return;
+    const panel = drawer.current;
+    panel.querySelector("button")?.focus();
+    const keepFocus = (event: KeyboardEvent) => {
+      if (event.key !== "Tab") return;
+      const links = panel.querySelectorAll<HTMLElement>("button, a[href]");
+      const first = links[0], last = links[links.length - 1];
+      if ((event.shiftKey && document.activeElement === first) ||
+          (!event.shiftKey && document.activeElement === last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+    };
+    document.addEventListener("keydown", keepFocus);
+    return () => {
+      document.removeEventListener("keydown", keepFocus);
+      menuTrigger.current?.focus({preventScroll:true});
+    };
+  }, [drawerOpen]);
 
   const isHomeRoute = pathname === "/";
   const isPitShopRoute = pathname.startsWith("/pit-shop") || pathname.startsWith("/pit-stop");
-  const pitShopPublicEnabled = brand.pit_shop_public_enabled !== false;
+  const pitShopPublicEnabled = brand.pit_shop_public_enabled !== false &&
+    navigation.some(n => n.is_visible && ["/pit-shop", "/pit-stop"].includes(n.href));
   const showPitShopInPrimaryNav = pitShopPublicEnabled && pitShopFeatured;
 
   const isSignedInAccount =
@@ -151,46 +174,13 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
     };
   }, [drawerOpen]);
 
-  const visibleNav = navigation.filter((n) => n.is_visible);
-  const navByHref = new Map(visibleNav.map((n) => [n.href, n]));
-
-  const partnerSubLinks: NavigationItem[] = [
-    navByHref.get("/partners") || {
-      id: "p-1",
-      location: "header",
-      label: "Partners",
-      href: "/partners",
-      sort_order: 1,
-      is_visible: true,
-      open_in_new_tab: false,
-    },
-    navByHref.get("/collaborators") || {
-      id: "p-2",
-      location: "header",
-      label: "Collaborators",
-      href: "/collaborators",
-      sort_order: 2,
-      is_visible: true,
-      open_in_new_tab: false,
-    },
-    navByHref.get("/sponsors") || {
-      id: "p-3",
-      location: "header",
-      label: "Sponsors",
-      href: "/sponsors",
-      sort_order: 3,
-      is_visible: true,
-      open_in_new_tab: false,
-    },
-  ];
-
-  const primaryLinks = [
-    { href: "/", label: "Home" },
-    { href: "/drivers", label: "Drivers" },
-    { href: "/sim-shepherds", label: "Sim Shepherds" },
-    { href: "/racing", label: "Racing & Events" },
-    { href: "/news", label: "News" },
-  ];
+  const visibleNav = navigation.filter(n => n.location === "header" && n.is_visible);
+  const partnerSubLinks = visibleNav.filter(n => PARTNERS_GROUP_HREFS.has(n.href));
+  const primaryLinks = visibleNav.filter(n => ["/", "/drivers", "/sim-shepherds", "/racing", "/news"].includes(n.href))
+    .map(n => ({...n, label: n.href === "/racing" && n.label === "Racing" ? "Racing & Events" : n.label}));
+  const shop = visibleNav.find(n => n.href === "/pit-stop" || n.href === "/pit-shop");
+  const shopLabel = shop?.label === "ASRT Pit Stop" ? "Pit Shop" : shop?.label;
+  const contact = visibleNav.find(n => n.href === "/contact");
 
   const discordInviteUrl = brand.discord_invite_url?.trim() || "";
   const hasDiscordInvite =
@@ -243,7 +233,7 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
             })}
 
             {/* Partners Dropdown */}
-            <div ref={dropdownRef} className="relative">
+            {partnerSubLinks.length > 0 && <div ref={dropdownRef} className="relative">
               <button
                 type="button"
                 onClick={() => setPartnersOpen((v) => !v)}
@@ -300,7 +290,7 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
                   </motion.div>
                 )}
               </AnimatePresence>
-            </div>
+            </div>}
 
             {primaryLinks.slice(3).map((item) => {
               const active = pathname.startsWith(item.href);
@@ -332,7 +322,7 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
                 }`}
               >
                 <span className="h-1 w-1 rounded-full bg-asrt-gold" />
-                <span>Pit Shop</span>
+                <span>{shopLabel}</span>
                 {isPitShopRoute && (
                   <span className="absolute inset-x-0 -bottom-0.5 h-[1.5px] bg-asrt-gold" />
                 )}
@@ -469,8 +459,9 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
               onClick={() => setDrawerOpen((v) => !v)}
               aria-label={drawerOpen ? "Close navigation menu" : "Open navigation menu"}
               aria-expanded={drawerOpen}
+              ref={menuTrigger}
               aria-controls="asrt-navigation-drawer"
-              className="inline-flex h-9 w-9 items-center justify-center text-white/80 transition-colors hover:text-asrt-goldLight"
+              className="inline-flex h-11 w-11 items-center justify-center text-white/80 transition-colors hover:text-asrt-goldLight"
             >
               {drawerOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
             </button>
@@ -494,6 +485,7 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
             />
 
             <motion.aside
+              ref={drawer}
               role="dialog"
               aria-modal="true"
               aria-label="ASRT Platform Navigation"
@@ -511,7 +503,7 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
                   type="button"
                   onClick={() => setDrawerOpen(false)}
                   aria-label="Close navigation menu"
-                  className="inline-flex h-8 w-8 items-center justify-center text-white/65 transition-colors hover:text-white"
+                  className="inline-flex h-11 w-11 items-center justify-center text-white/65 transition-colors hover:text-white"
                 >
                   <X className="h-5 w-5" />
                 </button>
@@ -552,7 +544,7 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
                         onClick={() => setDrawerOpen(false)}
                         className="flex items-center justify-between py-2.5 text-sm font-medium uppercase tracking-[0.12em] text-asrt-goldLight hover:text-white"
                       >
-                        <span>Pit Shop</span>
+                        <span>{shopLabel}</span>
                         <ChevronRight className="h-4 w-4 opacity-40" />
                       </Link>
                     )}
@@ -581,7 +573,7 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
                         </Link>
                       );
                     })}
-                    <Link
+                    {contact && <Link
                       href="/contact"
                       aria-current={pathname === "/contact" ? "page" : undefined}
                       onClick={() => setDrawerOpen(false)}
@@ -591,9 +583,9 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
                           : "text-white/65 hover:text-white"
                       }`}
                     >
-                      <span>Get in Touch</span>
+                      <span>{contact.label}</span>
                       <ChevronRight className="h-3.5 w-3.5 opacity-40" />
-                    </Link>
+                    </Link>}
 
                     {pitShopPublicEnabled && !showPitShopInPrimaryNav && (
                       <Link
@@ -602,7 +594,7 @@ export function Navbar({ brand, navigation, pitShopFeatured }: NavbarProps) {
                         onClick={() => setDrawerOpen(false)}
                         className="flex items-center justify-between py-2 text-xs font-medium uppercase tracking-[0.14em] text-white/65 transition-colors hover:text-white"
                       >
-                        <span>Pit Shop</span>
+                        <span>{shopLabel}</span>
                         <ChevronRight className="h-3.5 w-3.5" />
                       </Link>
                     )}

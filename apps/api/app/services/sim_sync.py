@@ -12,8 +12,7 @@ Critical Rules:
 2. Never fabricate playtime: if Steam profile/game details are private or unavailable, store
    lifetime_minutes=None and sync_status="private_or_unavailable" (NEVER 0 hours).
 3. Never scrape LMU RaceControl or iRacing private pages.
-4. iRacing OAuth2 client registration is currently paused by iRacing; the adapter reports
-   not_configured honestly until official credentials are granted.
+4. Direct iRacing data requires an authorized connector. Never infer access from an ID.
 5. Never put self-declared iRacing entries into the verified iRacing directory.
 """
 
@@ -23,11 +22,11 @@ import logging
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
+from app.services.steam import STEAM_PLAYER_SUMMARIES_ENDPOINT
 from app.models.drivers import (
     DriverProfile,
     DriverProviderSyncJob,
@@ -66,8 +65,7 @@ SUPPORTED_SIMULATOR_CATALOG = [
         "is_community_activity": False,
         "parent_simulator": None,
         "detection_note": (
-            "Verified via official iRacing OAuth2 (currently paused by iRacing for new third-party clients) "
-            "or Steam AppID 266410 when launched via Steam with public game details."
+            "Steam AppID 266410 confirms Steam library availability. Direct competitive data is unavailable."
         ),
     },
     {
@@ -118,35 +116,18 @@ class SteamLibrarySyncResult:
     status: str  # synced | private_or_unavailable | not_configured | error
     games: list[SteamGameSnapshot]
     message: str
+    active_simulator: str | None = None
 
 
 class IRacingProviderAdapter:
-    """
-    Official iRacing OAuth2 / Data API adapter foundation.
-    As of 2025/2026, iRacing paused new third-party OAuth client ID registrations.
-    Never scrapes private pages or collects member passwords.
-    """
-
-    AUTHORIZE_URL = "https://oauth.iracing.com/oauth2/authorize"
-    TOKEN_URL = "https://oauth.iracing.com/oauth2/token"
-    PROFILE_URL = "https://oauth.iracing.com/oauth2/iracing/profile"
+    """Direct statistics require a separately authorized connector and driver consent."""
 
     def get_status(self) -> dict[str, Any]:
-        settings = get_settings()
-        configured = bool(settings.iracing_client_id)
         return {
             "provider": "iracing",
-            "configured": configured,
-            "status": "ready" if configured else "unavailable_provider_paused",
-            "message": (
-                "Official iRacing OAuth2 PKCE adapter ready."
-                if configured
-                else (
-                    "Official iRacing OAuth2 client registration is currently paused by iRacing "
-                    "for new third-party applications. Direct iRacing verification will activate "
-                    "once iRacing reopens client registration and credentials are added to .env."
-                )
-            ),
+            "configured": False,
+            "status": "not_connected",
+            "message": "ASRT can verify the Steam edition. Direct iRacing ratings and race history are unavailable.",
         }
 
 
@@ -160,6 +141,10 @@ def is_eligible_for_directory(sim_profile: DriverSimulatorProfile, directory_key
       (Manual self_declared selection alone does NOT place a driver into a verified simulator directory!)
     - For No Hesi: requires Assetto Corsa ("ac") reliable association AND "no_hesi" tag in activity_tags_json.
     """
+    if sim_profile.verification_source == "Steam Web API":
+        refreshed = sim_profile.last_synced_at or sim_profile.created_at
+        if refreshed is None or refreshed.replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc) - timedelta(hours=24):
+            return False
     reliable = (
         sim_profile.ownership_detected
         or sim_profile.verification_status in ("provider_verified", "verified", "admin_verified")
@@ -186,13 +171,11 @@ async def fetch_steam_owned_simulators(
             status="not_configured",
             games=[],
             message=(
-                "STEAM_WEB_API_KEY is not configured on the server. Automatic Steam game-library "
-                "detection requires a free server-side Steam Web API key."
+                "ASRT has not enabled Steam library checks yet. You can continue and refresh later."
             ),
         )
 
     params: list[tuple[str, str | int]] = [
-        ("key", api_key),
         ("steamid", steam_id_64),
         ("include_played_free_games", 1),
         ("include_appinfo", 1),
@@ -204,7 +187,11 @@ async def fetch_steam_owned_simulators(
     close_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=10.0)
     try:
-        res = await client.get(STEAM_OWNED_GAMES_ENDPOINT, params=params)
+        res = await client.get(
+            STEAM_OWNED_GAMES_ENDPOINT,
+            params=params,
+            headers={"x-webapi-key": api_key},
+        )
         if res.status_code != 200:
             return SteamLibrarySyncResult(
                 status="error",
@@ -248,12 +235,30 @@ async def fetch_steam_owned_simulators(
                     last_played_at=last_played,
                 )
             )
+        active_simulator = None
+        if snapshots:
+            # Optional presence is limited to the four supported titles and never blocks library import.
+            try:
+                presence = await client.get(
+                    STEAM_PLAYER_SUMMARIES_ENDPOINT,
+                    params={"steamids": steam_id_64},
+                    headers={"x-webapi-key": api_key},
+                    timeout=3.0,
+                )
+                if presence.status_code == 200:
+                    players = presence.json().get("response", {}).get("players", [])
+                    for player in players:
+                        if str(player.get("steamid")) == steam_id_64:
+                            active_simulator = APPID_TO_SIMULATOR.get(int(player.get("gameid") or 0))
+            except (httpx.HTTPError, AttributeError, TypeError, ValueError):
+                pass
         return SteamLibrarySyncResult(
             status="synced",
+            active_simulator=active_simulator,
             games=snapshots,
             message=f"Steam library sync complete ({len(snapshots)} supported simulator(s) detected).",
         )
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, AttributeError, TypeError, ValueError, OverflowError, OSError) as exc:
         logger.warning("Steam owned games network error: %s", type(exc).__name__)
         return SteamLibrarySyncResult(
             status="error",
@@ -326,6 +331,13 @@ async def sync_driver_steam_simulators(
         http_client=http_client,
     )
 
+    # A disconnect may have completed while awaiting Steam. Never restore provider data after it.
+    current_id = await db.scalar(
+        select(DriverProfile.steam_id_64).where(DriverProfile.id == driver.id).with_for_update()
+    )
+    if not current_id or current_id != driver.steam_id_64:
+        raise ValueError("Steam connection changed. Please refresh your account.")
+
     existing_sims = (
         await db.execute(
             select(DriverSimulatorProfile).where(DriverSimulatorProfile.driver_id == driver.id)
@@ -333,7 +345,19 @@ async def sync_driver_steam_simulators(
     ).scalars().all()
     by_sim = {s.simulator.lower(): s for s in existing_sims}
 
-    if result.status == "synced":
+    if result.status in ("synced", "private_or_unavailable"):
+        detected = {snap.simulator for snap in result.games}
+        for key, row in by_sim.items():
+            if key not in STEAM_SIMULATOR_APPIDS or key in detected:
+                continue
+            # Clear cached Steam data immediately after privacy changes or removed ownership.
+            row.lifetime_minutes = row.recent_2w_minutes = row.last_played_at = row.current_playing = None
+            row.ownership_detected = False
+            row.sync_status = "not_owned" if result.status == "synced" else result.status
+            row.last_synced_at = now
+            row.last_sync_error = result.message if result.status != "synced" else ""
+            if row.verification_source == "Steam Web API":
+                row.verification_status = "unavailable"
         for snap in result.games:
             row = by_sim.get(snap.simulator)
             if row is None:
@@ -363,23 +387,14 @@ async def sync_driver_steam_simulators(
                 row.sync_status = "synced"
                 row.last_sync_error = ""
                 row.last_synced_at = now
-    elif result.status == "private_or_unavailable":
-        # Explicitly mark Steam-tracked entries unavailable without inventing 0 hours!
-        for sim_key in STEAM_SIMULATOR_APPIDS:
-            row = by_sim.get(sim_key)
-            if row is not None:
-                row.sync_status = "private_or_unavailable"
-                row.last_sync_error = result.message
-                row.last_synced_at = now
-                if not row.ownership_detected:
-                    row.lifetime_minutes = None
-                    row.recent_2w_minutes = None
-    elif result.status == "error":
+            row.current_playing = True if result.active_simulator == snap.simulator else None
+    elif result.status in ("error", "not_configured"):
         for row in existing_sims:
             if row.simulator.lower() in STEAM_SIMULATOR_APPIDS:
-                row.sync_status = "error"
+                row.sync_status = result.status
                 row.last_sync_error = result.message
-                row.last_synced_at = now
+                row.current_playing = None
+                # Preserve the last successful verification time so stale data naturally expires.
 
     job = DriverProviderSyncJob(
         driver_id=driver.id,
@@ -403,41 +418,30 @@ async def run_staggered_simulator_sync_pass(db: AsyncSession, batch_size: int = 
     if not settings.steam_web_api_key:
         return 0
     cutoff = datetime.now(timezone.utc) - timedelta(hours=6)
-    drivers = (
-        await db.execute(
-            select(DriverProfile)
-            .options(selectinload(DriverProfile.simulators))
-            .where(
-                DriverProfile.steam_id_64.is_not(None),
-                DriverProfile.steam_import_source != "simulated_local_test",
-            )
-            .limit(batch_size * 3)
+    latest = (
+        select(DriverProviderSyncJob.driver_id, func.max(DriverProviderSyncJob.created_at).label("checked"))
+        .where(DriverProviderSyncJob.provider == "steam_library")
+        .group_by(DriverProviderSyncJob.driver_id)
+        .subquery()
+    )
+    drivers = (await db.scalars(
+        select(DriverProfile)
+        .outerjoin(latest, latest.c.driver_id == DriverProfile.id)
+        .where(
+            DriverProfile.steam_id_64.is_not(None),
+            DriverProfile.steam_verified_at.is_not(None),
+            DriverProfile.steam_import_source != "simulated_local_test",
+            (latest.c.checked.is_(None) | (latest.c.checked <= cutoff)),
         )
-    ).scalars().all()
-
+        .order_by(latest.c.checked.asc().nullsfirst(), DriverProfile.id)
+        .limit(batch_size)
+    )).all()
     synced = 0
     for drv in drivers:
-        if synced >= batch_size:
-            break
-        last_job = (
-            await db.execute(
-                select(DriverProviderSyncJob)
-                .where(
-                    DriverProviderSyncJob.driver_id == drv.id,
-                    DriverProviderSyncJob.provider == "steam_library",
-                )
-                .order_by(DriverProviderSyncJob.created_at.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if last_job is not None:
-            created = last_job.created_at
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
-            if created > cutoff:
-                continue
-        await sync_driver_steam_simulators(
-            db, drv, triggered_by="scheduled", enforce_cooldown=False
-        )
-        synced += 1
+        try:
+            await sync_driver_steam_simulators(db, drv, triggered_by="scheduled", enforce_cooldown=False)
+            synced += 1
+        except ValueError:
+            # A driver disconnected while this batch was running.
+            continue
     return synced

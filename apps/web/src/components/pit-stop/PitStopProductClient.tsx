@@ -5,13 +5,13 @@ import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
-  CheckCircle2,
   ExternalLink,
   Info,
   Store,
 } from "lucide-react";
 
 import { PitShopBrandMark } from "@/components/ui/PitShopBrandMark";
+import { ProductHeader } from "./ProductHeader";
 import {
   formatInr,
   marketplaceApi,
@@ -27,18 +27,26 @@ export function PitStopProductClient({ slug }: { slug: string }) {
   const [isHidden, setIsHidden] = useState(false);
 
   useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(null);
+    setIsHidden(false);
+    setProduct(null);
     marketplaceApi
       .getProductDetail(slug)
       .then((res) => {
+        if (!active) return;
         setProduct(res.product);
         setDisclosure(res.disclosure);
       })
       .catch((err) => {
+        if (!active) return;
         const e = err as Error & { code?: string };
         if (e.code === "pit_shop_hidden") setIsHidden(true);
         setError(e.message || "Product not found.");
       })
-      .finally(() => setLoading(false));
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
   }, [slug]);
 
   if (loading) {
@@ -85,48 +93,14 @@ export function PitStopProductClient({ slug }: { slug: string }) {
           <PitShopBrandMark size="nav" />
         </div>
 
-        <section className="asrt-panel asrt-panel-chamfer mt-6 p-7 lg:p-9">
-          <div className="flex flex-wrap items-start justify-between gap-6">
-            <div>
-              <span className="font-mono text-xs uppercase tracking-widest text-asrt-accent">
-                {product.brand} · {product.category.replace("_", " ")}
-              </span>
-              <h1 className="mt-2 font-display text-4xl font-extrabold uppercase text-white sm:text-5xl">
-                {product.name}
-              </h1>
-              <p className="mt-2 font-mono text-xs text-asrt-muted">
-                Canonical Model: {product.model} · Variant: {product.variant}
-              </p>
-              {product.sponsored_label && (
-                <span className="mt-3 inline-block border border-amber-400/40 bg-amber-500/10 px-2.5 py-1 font-mono text-[10px] uppercase text-amber-300">
-                  {product.sponsored_label}
-                </span>
-              )}
-            </div>
-
-            {product.min_price_inr !== null && (
-              <div className="border border-white/10 bg-black/40 px-6 py-4 text-right">
-                <p className="font-mono text-[10px] uppercase text-asrt-muted">
-                  Lowest Listed INR Price
-                </p>
-                <p className="mt-1 font-display text-4xl font-extrabold text-white">
-                  {formatInr(product.min_price_inr)}
-                </p>
-                <p className="mt-1 font-mono text-[11px] text-emerald-400">
-                  Across {product.offer_count} participating retailer
-                  {product.offer_count === 1 ? "" : "s"}
-                </p>
-              </div>
-            )}
-          </div>
-
+        <ProductHeader product={product}>
           {disclosure && (
             <div className="mt-6 flex items-start gap-2.5 border border-white/10 bg-black/40 px-4 py-3 text-xs text-asrt-muted">
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-asrt-accent" />
               <p>{disclosure}</p>
             </div>
           )}
-        </section>
+        </ProductHeader>
 
         {/* Independent Retailer Offers Comparison Table */}
         <section className="mt-8">
@@ -134,8 +108,7 @@ export function PitStopProductClient({ slug }: { slug: string }) {
             Compare Participating Indian Retailers
           </h2>
           <p className="mt-1 text-xs text-asrt-muted">
-            Sorted strictly from lowest to highest verified INR price. Every outbound button passes
-            through ASRT&apos;s central click redirect.
+            Prices are sorted lowest first. Check final stock and shipping directly with the retailer.
           </p>
 
           <div className="mt-5 overflow-x-auto border border-white/10 bg-asrt-surface">
@@ -159,13 +132,14 @@ export function PitStopProductClient({ slug }: { slug: string }) {
                         <div>
                           <p className="font-semibold text-white">
                             {offer.retailer_name}
-                            {idx === 0 && (
+                            {idx === 0 && !offer.is_stale && (
                               <span className="ml-2 border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[9px] uppercase text-emerald-300">
                                 Best Price
                               </span>
                             )}
                           </p>
                           <p className="text-xs text-asrt-muted">{offer.retailer_title}</p>
+                          <p className="text-xs text-asrt-muted">{offer.retailer_domain}</p>
                         </div>
                       </div>
                     </td>
@@ -173,27 +147,27 @@ export function PitStopProductClient({ slug }: { slug: string }) {
                       <p className="font-display text-2xl font-bold text-white">
                         {formatInr(offer.price_inr)}
                       </p>
-                      {offer.mrp_inr && offer.mrp_inr > offer.price_inr && (
+                      {offer.mrp_inr && offer.price_inr !== null && offer.mrp_inr > offer.price_inr && (
                         <p className="font-mono text-[11px] text-asrt-muted line-through">
                           MRP {formatInr(offer.mrp_inr)}
                         </p>
                       )}
                     </td>
                     <td className="px-5 py-4">
-                      <span className="inline-flex items-center gap-1 font-mono text-xs uppercase text-emerald-300">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        {offer.availability_status.replace("_", " ")}
+                      <span className="inline-flex items-center gap-1 font-mono text-xs uppercase text-white">
+                        {offer.availability_status.replaceAll("_", " ")}
                       </span>
                       {offer.shipping_info && (
                         <p className="mt-1 text-[11px] text-asrt-muted">{offer.shipping_info}</p>
                       )}
                     </td>
                     <td className="px-5 py-4 font-mono text-xs text-asrt-muted">
-                      <span>{new Date(offer.last_synced_at).toLocaleDateString()}</span>
+                      <span>{new Date(offer.last_synced_at).toLocaleString()}</span>
+                      <p className="mt-1">{offer.source_type.replaceAll("_", " ")}</p>
                       {offer.is_stale && (
                         <span className="mt-1 flex items-center gap-1 text-[10px] text-amber-300">
                           <AlertTriangle className="h-3 w-3" />
-                          Stale (&gt;14d)
+                          Feed unavailable or over 14 days old
                         </span>
                       )}
                     </td>

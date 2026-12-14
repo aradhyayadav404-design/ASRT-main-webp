@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
-from httpx import ASGITransport, AsyncClient, Request, Response
+from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
 import pytest
 from sqlalchemy import delete, select
 
@@ -21,6 +21,7 @@ from app.models.users import AdminAuditLog, User
 from app.services.steam import (
     SteamAuthError,
     SteamPublicProfile,
+    fetch_steam_public_profile,
     verify_steam_openid_callback,
 )
 
@@ -32,8 +33,6 @@ async def test_steam_openid_cryptographic_verification_unit():
         assert request.method == "POST"
         assert b"openid.mode=check_authentication" in request.content
         return Response(200, text="ns:http://specs.openid.net/auth/2.0\nis_valid:true\n")
-
-    from httpx import MockTransport
 
     async with AsyncClient(transport=MockTransport(mock_valid_transport)) as client:
         steam_id = await verify_steam_openid_callback(
@@ -65,6 +64,23 @@ async def test_steam_openid_cryptographic_verification_unit():
     with pytest.raises(SteamAuthError) as cancel_exc:
         await verify_steam_openid_callback({"openid.mode": "cancel"})
     assert cancel_exc.value.code == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_steam_profile_import_keeps_api_key_out_of_request_url():
+    steam_id = "76561198012345678"
+    test_key = "test-steam-web-api-key"
+
+    def handle_profile_request(request: Request) -> Response:
+        assert request.headers["x-webapi-key"] == test_key
+        assert dict(request.url.params) == {"steamids": steam_id}
+        return Response(200, json={"response": {"players": [{"personaname": "Grid Tester"}]}})
+
+    async with AsyncClient(transport=MockTransport(handle_profile_request)) as client:
+        profile = await fetch_steam_public_profile(steam_id, steam_web_api_key=test_key, http_client=client)
+
+    assert profile.import_source == "steam_web_api"
+    assert profile.display_name == "Grid Tester"
 
 
 @pytest.mark.asyncio

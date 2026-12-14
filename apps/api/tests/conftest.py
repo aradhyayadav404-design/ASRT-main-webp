@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 import pytest
 
-TEST_DB = Path(__file__).parent / "test_asrt.db"
+TEST_DB = Path(__file__).parent / f"test_asrt_{os.getpid()}.db"
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{TEST_DB.as_posix()}"
 os.environ["DATABASE_URL_SYNC"] = f"sqlite:///{TEST_DB.as_posix()}"
 os.environ["ASRT_ENV"] = "test"

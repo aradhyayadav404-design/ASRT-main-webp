@@ -6,11 +6,12 @@ Note: Email is NEVER used for website registration or login (Steam is the only w
 """
 
 from datetime import datetime, timedelta, timezone
+from html import escape
 import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +21,7 @@ from app.core.database import get_db
 from app.core.security import require_roles
 from app.models.content import NewsletterSubscriber
 from app.models.email_system import EmailCampaign, EmailDeliveryLog, EmailSenderConfig
+from app.models.racing import racing_time_utc
 from app.models.users import AdminAuditLog, User
 from app.services.email_service import (
     dispatch_approved_campaign,
@@ -56,7 +58,7 @@ def _audit(
 # Public Subscription, Verification, Preferences & Unsubscribe (Not Auth!)
 # ---------------------------------------------------------------------------
 class DualEmailSubscribeRequest(BaseModel):
-    email: EmailStr
+    email: EmailStr = Field(max_length=255)
     explicit_consent: bool
     subscribed_pit_shop: bool = False
     subscribed_community_events: bool = True
@@ -90,9 +92,18 @@ async def subscribe_email_updates(
 
     email_norm = payload.email.lower().strip()
     now = datetime.now(timezone.utc)
+    settings = get_settings()
+    preview = not settings.is_production and (settings.asrt_env == "test" or settings.enable_local_dev_auth_helpers)
+    preferred_key = "pit_shop" if payload.subscribed_pit_shop and not payload.subscribed_community_events else "community_events"
+    sender = await db.scalar(select(EmailSenderConfig).where(
+        EmailSenderConfig.sender_key == preferred_key,
+        EmailSenderConfig.is_active.is_(True), EmailSenderConfig.is_verified.is_(True),
+    ))
+    if sender is None and not preview:
+        raise HTTPException(503, "Email confirmation is unavailable. Please try again later.")
     response = {
         "status": "verification_pending",
-        "message": "Check your inbox for a confirmation email. Already subscribed? Use the preferences link in an ASRT email.",
+        "message": "For a new subscription, check your inbox for a confirmation link valid for 24 hours. Manage an existing subscription in the portal or via a link in an ASRT email.",
     }
 
     existing = (
@@ -102,7 +113,7 @@ async def subscribe_email_updates(
     ).scalar_one_or_none()
 
     if existing is not None:
-        if existing.is_verified and existing.unsubscribed_at is None:
+        if existing.linked_driver_id or existing.is_verified and existing.unsubscribed_at is None:
             return response
         if existing.verification_token and existing.consent_timestamp:
             last_request = existing.consent_timestamp
@@ -142,28 +153,22 @@ async def subscribe_email_updates(
         raise
 
     # Attempt real verification email using appropriate verified active sender
-    settings = get_settings()
     verify_url = f"{settings.frontend_url.rstrip('/')}/email/verify?token={sub.verification_token}"
-    preferred_key = "pit_shop" if (sub.subscribed_pit_shop and not sub.subscribed_community_events) else "community_events"
-    sender = (
-        await db.execute(
-            select(EmailSenderConfig).where(
-                EmailSenderConfig.sender_key == preferred_key,
-                EmailSenderConfig.is_active.is_(True),
-                EmailSenderConfig.is_verified.is_(True),
-            )
-        )
-    ).scalar_one_or_none()
-
     if sender is not None:
-        await send_via_sender_config(
+        accepted, _ = await send_via_sender_config(
             sender,
             to_email=sub.email,
             subject=f"[{sender.display_name}] Confirm Your Email Subscription",
-            body_text=f"Confirm your ASRT email subscription here: {verify_url}",
-            body_html=f"<p>Confirm your subscription to <strong>{sender.display_name}</strong>: <a href='{verify_url}'>{verify_url}</a></p>",
+            body_text=f"Confirm your ASRT email subscription within 24 hours\n{verify_url}",
+            body_html=f"<p>Confirm your subscription to <strong>{escape(sender.display_name)}</strong> within 24 hours. <a href='{escape(verify_url)}'>Confirm email</a></p>",
         )
-    if not settings.is_production and (settings.asrt_env == "test" or settings.enable_local_dev_auth_helpers):
+        if not accepted and not preview:
+            await db.execute(update(NewsletterSubscriber).where(
+                NewsletterSubscriber.id == sub.id, NewsletterSubscriber.verification_token == sub.verification_token
+            ).values(verification_token=None))
+            await db.commit()
+            raise HTTPException(503, "The email relay was unavailable. Please try again later.")
+    if preview:
         response.update(
             dev_verification_url=verify_url,
             dev_verification_token=sub.verification_token,
@@ -182,6 +187,7 @@ async def verify_email_subscription(
             select(NewsletterSubscriber).where(
                 NewsletterSubscriber.verification_token == payload.token.strip(),
                 NewsletterSubscriber.is_verified.is_(False),
+                NewsletterSubscriber.consent_timestamp > datetime.now(timezone.utc) - timedelta(hours=24),
             ).with_for_update()
         )
     ).scalar_one_or_none()
@@ -245,6 +251,8 @@ async def update_email_preferences(
         raise HTTPException(status_code=409, detail="Confirm your email before enabling subscription categories.")
     sub.subscribed_pit_shop = payload.subscribed_pit_shop
     sub.subscribed_community_events = payload.subscribed_community_events
+    sub.consent_given = payload.subscribed_pit_shop or payload.subscribed_community_events
+    sub.consent_timestamp = datetime.now(timezone.utc)
     if payload.subscribed_pit_shop or payload.subscribed_community_events:
         sub.unsubscribed_at = None
     else:
@@ -274,6 +282,8 @@ async def unsubscribe_email_updates(
     if sub is None:
         raise HTTPException(status_code=404, detail="Unsubscribe link not found.")
     sub.unsubscribed_at = datetime.now(timezone.utc)
+    sub.consent_given = False
+    sub.consent_timestamp = sub.unsubscribed_at
     sub.verification_token = None
     sub.subscribed_pit_shop = False
     sub.subscribed_community_events = False
@@ -345,17 +355,16 @@ def _serialize_sender(s: EmailSenderConfig) -> dict:
 @router.get("/admin/email/senders")
 async def admin_list_email_senders(
     db: AsyncSession = Depends(get_db),
-    _current_user: User = Depends(require_roles("owner", "admin")),
+    _current_user: User = Depends(require_roles("owner")),
 ):
     rows = (
         await db.execute(select(EmailSenderConfig).order_by(EmailSenderConfig.sender_key.asc()))
     ).scalars().all()
     return {
         "deliverability_note": (
-            "Two genuinely separate sender identities are maintained (ASRT.co Pit Shop and "
-            "ASRT / Discord & Events). Use free/self-hosted SMTP (Zoho Free SMTP, Brevo Free "
-            "300/day, or a self-hosted relay with SPF/DKIM/DMARC DNS records). Never marked "
-            "verified until a real SMTP test succeeds."
+            "Configure separate senders for community updates and Pit Shop promotions. Use an approved SMTP "
+            "relay and configure SPF, DKIM and DMARC for the sending domain. Save the sender, run a test, "
+            "then enable Active and save again. The relay accepting a test does not guarantee inbox placement."
         ),
         "senders": [_serialize_sender(s) for s in rows],
     }
@@ -367,10 +376,12 @@ async def admin_update_email_sender(
     payload: SenderConfigUpdateRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles("owner", "admin")),
+    current_user: User = Depends(require_roles("owner")),
 ):
     if sender_key not in ("pit_shop", "community_events"):
         raise HTTPException(status_code=400, detail="sender_key must be 'pit_shop' or 'community_events'.")
+    if any("\n" in v or "\r" in v for v in (payload.display_name, payload.from_email, payload.reply_to_email)):
+        raise HTTPException(422, "Use one line for each email header.")
 
     sender = (
         await db.execute(
@@ -381,10 +392,17 @@ async def admin_update_email_sender(
         sender = EmailSenderConfig(sender_key=sender_key, display_name=payload.display_name)
         db.add(sender)
 
-    # Changing host/from_email resets verification until re-tested honestly
-    if sender.smtp_host != payload.smtp_host.strip() or sender.from_email != payload.from_email.strip():
+    # Never forward an existing secret to a replacement relay.
+    if sender.smtp_host != payload.smtp_host.strip() or sender.smtp_port != payload.smtp_port:
+        sender.encrypted_smtp_password = ""
+    if (sender.smtp_host != payload.smtp_host.strip() or sender.from_email != payload.from_email.strip()
+            or sender.smtp_port != payload.smtp_port or sender.smtp_username != payload.smtp_username.strip()
+            or sender.use_tls != payload.use_tls or sender.provider_type != payload.provider_type
+            or payload.smtp_password or payload.clear_password):
         sender.is_verified = False
         sender.verified_at = None
+        sender.last_test_status = "never"
+        sender.last_test_error = ""
 
     sender.display_name = payload.display_name.strip()
     sender.from_email = payload.from_email.strip()
@@ -422,7 +440,7 @@ async def admin_test_email_sender(
     payload: SenderTestRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles("owner", "admin")),
+    current_user: User = Depends(require_roles("owner")),
 ):
     sender = (
         await db.execute(
@@ -456,7 +474,7 @@ async def admin_list_email_subscribers(
     category: str | None = Query(default=None),
     verified_only: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
-    _current_user: User = Depends(require_roles("owner", "admin")),
+    _current_user: User = Depends(require_roles("owner")),
 ):
     query = select(NewsletterSubscriber).order_by(NewsletterSubscriber.created_at.desc())
     if verified_only:
@@ -466,22 +484,18 @@ async def admin_list_email_subscribers(
     elif category == "community_events":
         query = query.where(NewsletterSubscriber.subscribed_community_events.is_(True))
 
+    subscribers = query.order_by(None).subquery()
+    active = (subscribers.c.is_verified.is_(True) & subscribers.c.consent_given.is_(True)
+              & subscribers.c.unsubscribed_at.is_(None))
+    counts = (await db.execute(select(
+        func.count().label("total"),
+        func.count().filter(active).label("verified_active"),
+        func.count().filter(active, subscribers.c.subscribed_pit_shop.is_(True)).label("pit_shop_verified"),
+        func.count().filter(active, subscribers.c.subscribed_community_events.is_(True)).label("community_verified"),
+    ).select_from(subscribers))).mappings().one()
     rows = (await db.execute(query.limit(200))).scalars().all()
     return {
-        "counts": {
-            "total": len(rows),
-            "verified_active": sum(1 for r in rows if r.is_verified and r.unsubscribed_at is None),
-            "pit_shop_verified": sum(
-                1
-                for r in rows
-                if r.is_verified and r.unsubscribed_at is None and r.subscribed_pit_shop
-            ),
-            "community_verified": sum(
-                1
-                for r in rows
-                if r.is_verified and r.unsubscribed_at is None and r.subscribed_community_events
-            ),
-        },
+        "counts": dict(counts),
         "subscribers": [
             {
                 "id": r.id,
@@ -502,7 +516,7 @@ async def admin_list_email_subscribers(
 @router.get("/admin/email/campaigns")
 async def admin_list_email_campaigns(
     db: AsyncSession = Depends(get_db),
-    _current_user: User = Depends(require_roles("owner", "admin")),
+    _current_user: User = Depends(require_roles("owner")),
 ):
     rows = (
         await db.execute(select(EmailCampaign).order_by(EmailCampaign.created_at.desc()).limit(100))
@@ -517,7 +531,7 @@ async def admin_list_email_campaigns(
             "audience_filter": c.audience_filter,
             "status": c.status,
             "approved_at": c.approved_at.isoformat() if c.approved_at else None,
-            "scheduled_for": c.scheduled_for.isoformat() if c.scheduled_for else None,
+            "scheduled_for": racing_time_utc(c.scheduled_for),
             "sent_at": c.sent_at.isoformat() if c.sent_at else None,
             "total_recipients": c.total_recipients,
             "sent_count": c.sent_count,
@@ -533,8 +547,16 @@ async def admin_create_email_campaign(
     payload: CampaignCreateRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles("owner", "admin")),
+    current_user: User = Depends(require_roles("owner")),
 ):
+    category = "pit_shop_verified" if payload.sender_key == "pit_shop" else "community_verified"
+    if payload.audience_filter not in (category, "all_verified"):
+        raise HTTPException(422, "Choose the subscriber category for this sender.")
+    if "\n" in payload.subject or "\r" in payload.subject or len(payload.subject.strip()) < 3 or len(payload.body_text.strip()) < 5:
+        raise HTTPException(422, "Provide a single-line subject and an email body.")
+    if payload.scheduled_for and (payload.scheduled_for.utcoffset() is None
+                                  or payload.scheduled_for <= datetime.now(timezone.utc)):
+        raise HTTPException(422, "Choose a future time with a time zone.")
     camp = EmailCampaign(
         sender_key=payload.sender_key,
         subject=payload.subject.strip(),
@@ -542,9 +564,9 @@ async def admin_create_email_campaign(
         body_html=payload.body_html,
         body_text=payload.body_text.strip(),
         cadence_type=payload.cadence_type,
-        audience_filter=payload.audience_filter,
+        audience_filter=category,
         status="draft",
-        scheduled_for=payload.scheduled_for,
+        scheduled_for=racing_time_utc(payload.scheduled_for),
         created_by_user_id=current_user.id,
     )
     db.add(camp)
@@ -562,12 +584,38 @@ async def admin_create_email_campaign(
     return {"id": camp.id, "status": camp.status}
 
 
+@router.get("/admin/email/campaigns/{campaign_id}")
+async def admin_preview_campaign(
+    campaign_id: str, db: AsyncSession = Depends(get_db), _: User = Depends(require_roles("owner")),
+):
+    camp = await db.get(EmailCampaign, campaign_id)
+    if not camp:
+        raise HTTPException(404, "Campaign not found.")
+    return {"body_text": camp.body_text, "body_html": camp.body_html}
+
+
+@router.post("/admin/email/campaigns/{campaign_id}/cancel")
+async def admin_cancel_campaign(
+    campaign_id: str, request: Request,
+    db: AsyncSession = Depends(get_db), owner: User = Depends(require_roles("owner")),
+):
+    result = await db.execute(update(EmailCampaign).where(
+        EmailCampaign.id == campaign_id, EmailCampaign.status.in_(("draft", "approved", "scheduled")),
+    ).values(status="cancelled"))
+    if result.rowcount != 1:
+        raise HTTPException(409, "This campaign is unavailable or has already entered the delivery queue.")
+    _audit(db, actor=owner, action="admin.email.campaign.cancel", resource_type="email_campaign",
+           resource_id=campaign_id, request=request)
+    await db.commit()
+    return {"status": "cancelled"}
+
+
 @router.post("/admin/email/campaigns/{campaign_id}/approve")
 async def admin_approve_email_campaign(
     campaign_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles("owner", "admin")),
+    current_user: User = Depends(require_roles("owner")),
 ):
     camp = (
         await db.execute(select(EmailCampaign).where(EmailCampaign.id == campaign_id))
@@ -577,9 +625,14 @@ async def admin_approve_email_campaign(
     if camp.status not in ("draft", "approved"):
         raise HTTPException(status_code=400, detail=f"Cannot approve campaign in '{camp.status}' state.")
 
-    camp.approved_by_user_id = current_user.id
-    camp.approved_at = datetime.now(timezone.utc)
-    camp.status = "scheduled" if camp.scheduled_for else "approved"
+    next_status = "scheduled" if camp.scheduled_for else "approved"
+    if camp.scheduled_for and racing_time_utc(camp.scheduled_for) <= datetime.now(timezone.utc):
+        raise HTTPException(409, "The scheduled time has passed. Create a new campaign before approving.")
+    result = await db.execute(update(EmailCampaign).where(
+        EmailCampaign.id == campaign_id, EmailCampaign.status.in_(("draft", "approved")),
+    ).values(approved_by_user_id=current_user.id, approved_at=datetime.now(timezone.utc), status=next_status))
+    if result.rowcount != 1:
+        raise HTTPException(409, "Campaign state changed. Refresh and try again.")
     _audit(
         db,
         actor=current_user,
@@ -598,7 +651,7 @@ async def admin_send_email_campaign(
     campaign_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles("owner", "admin")),
+    current_user: User = Depends(require_roles("owner")),
 ):
     camp = (
         await db.execute(select(EmailCampaign).where(EmailCampaign.id == campaign_id))
@@ -634,7 +687,7 @@ async def admin_send_email_campaign(
 async def admin_list_campaign_delivery_logs(
     campaign_id: str,
     db: AsyncSession = Depends(get_db),
-    _current_user: User = Depends(require_roles("owner", "admin")),
+    _current_user: User = Depends(require_roles("owner")),
 ):
     rows = (
         await db.execute(

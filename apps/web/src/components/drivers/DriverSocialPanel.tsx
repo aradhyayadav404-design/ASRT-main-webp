@@ -28,18 +28,14 @@ import {
 export function DriverSocialPanel({
   mode,
   initialConversationId,
-  discordNotifyEnabled,
   onNotify,
   onAccessLost,
-  onDiscordNotifyChange,
   onOpenChatTab,
 }: {
   mode: "friends" | "chat";
   initialConversationId?: string | null;
-  discordNotifyEnabled: boolean;
   onNotify: (type: "success" | "error", text: string) => void;
   onAccessLost: () => void;
-  onDiscordNotifyChange: (enabled: boolean) => void;
   onOpenChatTab: (conversationId: string) => void;
 }) {
   const [friends, setFriends] = useState<FriendsOverviewPayload | null>(null);
@@ -48,6 +44,8 @@ export function DriverSocialPanel({
     initialConversationId || null
   );
   const [messages, setMessages] = useState<DirectMessageItem[]>([]);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
@@ -55,6 +53,9 @@ export function DriverSocialPanel({
   const [reportReason, setReportReason] = useState("");
   const accessLost = useRef(false);
   const latestMessageRequest = useRef(0);
+  const scroller = useRef<HTMLDivElement>(null);
+  const selected = useRef<string | null>(null);
+  const oldestLoaded = useRef<string | null>(null);
 
   const lockPanel = useCallback(() => {
     if (!accessLost.current) {
@@ -94,11 +95,50 @@ export function DriverSocialPanel({
 
   const loadMessages = useCallback(async (convId: string) => {
     const requestId = ++latestMessageRequest.current;
-    const data = await trySocialRequest(() => socialApi.listMessages(convId, true));
+    const pinnedToBottom = !scroller.current ||
+      scroller.current.scrollHeight - scroller.current.scrollTop - scroller.current.clientHeight < 64;
+    const data = await trySocialRequest(() => socialApi.listMessages(convId, document.visibilityState === "visible"));
     if (data && requestId === latestMessageRequest.current) {
-      setMessages(data.messages);
+      if (!oldestLoaded.current) setHasOlder(data.has_older);
+      setMessages((prev) => {
+        if (!oldestLoaded.current) return data.messages;
+        const ids = new Set(data.messages.map((message) => message.id));
+        return [...prev.filter((message) => message.conversation_id === convId && !ids.has(message.id)), ...data.messages];
+      });
+      if (pinnedToBottom) requestAnimationFrame(() => {
+        if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+      });
     }
   }, [trySocialRequest]);
+
+  async function loadOlder(convId: string, firstId: string) {
+    if (loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const data = await trySocialRequest(() => socialApi.listMessages(convId, false, firstId), "Could not load earlier messages.");
+      if (!data || selected.current !== convId) return;
+      const oldHeight = scroller.current?.scrollHeight || 0;
+      oldestLoaded.current = data.messages[0]?.id || firstId;
+      setMessages((prev) => [...data.messages, ...prev]);
+      setHasOlder(data.has_older);
+      requestAnimationFrame(() => {
+        if (scroller.current) scroller.current.scrollTop += scroller.current.scrollHeight - oldHeight;
+      });
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
+
+  useEffect(() => {
+    selected.current = selectedConvId;
+    latestMessageRequest.current++;
+    oldestLoaded.current = null;
+    setHasOlder(false);
+    setMessages([]);
+    setDraft("");
+    setReportingMsgId(null);
+    setReportReason("");
+  }, [selectedConvId]);
 
   useEffect(() => {
     if (initialConversationId) {
@@ -111,7 +151,6 @@ export function DriverSocialPanel({
   }, [mode, loadFriends, loadConversations]);
 
   useEffect(() => {
-    if (mode === "chat" && wsConnected) return;
     const refreshAccess = () => {
       if (document.visibilityState !== "visible") return;
       if (mode === "chat" && selectedConvId) {
@@ -120,7 +159,7 @@ export function DriverSocialPanel({
         void (mode === "friends" ? loadFriends() : loadConversations());
       }
     };
-    const interval = window.setInterval(refreshAccess, 15_000);
+    const interval = window.setInterval(refreshAccess, wsConnected ? 30_000 : 15_000);
     document.addEventListener("visibilitychange", refreshAccess);
     return () => {
       window.clearInterval(interval);
@@ -184,9 +223,12 @@ export function DriverSocialPanel({
         () => socialApi.sendMessage(selectedConvId, draft.trim()),
         "Could not send message.",
       );
-      if (!created) return;
+      if (!created || selected.current !== selectedConvId) return;
       setMessages((prev) => prev.some((message) => message.id === created.id) ? prev : [...prev, created]);
       setDraft("");
+      requestAnimationFrame(() => {
+        if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+      });
       await loadConversations();
     } finally {
       setSending(false);
@@ -223,21 +265,6 @@ export function DriverSocialPanel({
     onNotify("success", "Message reported for audited ASRT moderation review.");
   }
 
-  async function handleToggleDiscordNotify(next: boolean) {
-    const preferences = await trySocialRequest(
-      () => socialApi.updateDiscordPreferences(next),
-      "Could not update Discord preferences.",
-    );
-    if (!preferences) return;
-    onDiscordNotifyChange(preferences.discord_notify_enabled);
-    onNotify(
-      "success",
-      preferences.discord_notify_enabled
-        ? "Opted in to future ARC Discord notifications."
-        : "Disabled future ARC Discord notifications.",
-    );
-  }
-
   async function updateFriends(request: () => Promise<unknown>, successMessage: string) {
     const result = await trySocialRequest(request, "Could not update your friends list.");
     if (!result) return;
@@ -261,15 +288,9 @@ export function DriverSocialPanel({
               to add them.
             </p>
           </div>
-          <label className="inline-flex cursor-pointer items-center gap-2 border border-white/10 bg-black/40 px-3 py-2 text-xs text-asrt-muted">
-            <input
-              type="checkbox"
-              checked={discordNotifyEnabled}
-              onChange={(e) => handleToggleDiscordNotify(e.target.checked)}
-              className="accent-asrt-accent"
-            />
-            <span>Opt-in to future ARC Discord notifications</span>
-          </label>
+          <Link href="/drivers/portal?tab=notifications" className="text-sm text-asrt-gold hover:underline">
+            Notification settings
+          </Link>
         </div>
 
         {/* Incoming Requests */}
@@ -337,7 +358,7 @@ export function DriverSocialPanel({
               {friends.accepted.map((item) => (
                 <div
                   key={item.friendship_id}
-                  className="flex items-center justify-between gap-3 border border-white/10 bg-asrt-surface p-4"
+                  className="flex flex-wrap items-center justify-between gap-3 border border-white/10 bg-asrt-surface p-4"
                 >
                   <div>
                     <Link
@@ -533,7 +554,7 @@ export function DriverSocialPanel({
         <div className="flex flex-col justify-between border border-white/10 bg-black/40 p-4 lg:col-span-8">
           {activeConv ? (
             <>
-              <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
                 <div>
                   <Link
                     href={`/drivers/${activeConv.other_driver.slug}`}
@@ -545,6 +566,21 @@ export function DriverSocialPanel({
                     {activeConv.can_send ? "Accepted ASRT Friend" : "Messaging Unavailable"}
                   </p>
                 </div>
+                {activeConv.can_send && (
+                  <button type="button" className="min-h-10 px-2 text-xs text-red-300"
+                    onClick={async () => {
+                      if (!window.confirm("Block this driver and end the friendship?")) return;
+                      const result = await trySocialRequest(
+                        () => socialApi.blockDriver(activeConv.other_driver.driver_id), "Could not block this driver."
+                      );
+                      if (result) {
+                        await loadConversations();
+                        onNotify("success", "Driver blocked. Manage blocks in Friends.");
+                      }
+                    }}>
+                    Block
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => loadMessages(activeConv.conversation_id)}
@@ -554,7 +590,14 @@ export function DriverSocialPanel({
                 </button>
               </div>
 
-              <div className="my-4 flex-1 space-y-3 overflow-y-auto max-h-[340px] pr-1">
+              <div ref={scroller} aria-label="Messages" className="my-4 flex-1 space-y-3 overflow-y-auto max-h-[340px] pr-1">
+                {hasOlder && activeMessages.length > 0 && (
+                  <button type="button" disabled={loadingOlder}
+                    className="min-h-10 w-full border border-white/15 text-sm text-asrt-gold hover:border-asrt-gold"
+                    onClick={() => loadOlder(activeConv.conversation_id, activeMessages[0].id)}>
+                    {loadingOlder ? "Loading…" : "Load earlier messages"}
+                  </button>
+                )}
                 {activeMessages.length > 0 ? (
                   activeMessages.map((m) => (
                     <div
@@ -570,15 +613,20 @@ export function DriverSocialPanel({
                             : "border-white/15 bg-asrt-surface text-asrt-text"
                         }`}
                       >
-                        <p>{m.is_deleted ? "[Message deleted by sender]" : m.body}</p>
+                        <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                          {m.is_deleted ? "[Message deleted by sender]" : m.body.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")}
+                        </p>
                         <div className="mt-1.5 flex items-center justify-between gap-4 font-mono text-[10px] text-asrt-muted">
-                          <span>{new Date(m.created_at).toLocaleTimeString()}</span>
+                          <time dateTime={m.created_at}>
+                            {new Date(m.created_at).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })}
+                            {m.is_mine && !m.is_deleted && (m.read ? " · Read" : " · Sent")}
+                          </time>
                           <div className="flex items-center gap-2">
                             {m.is_mine && !m.is_deleted && (
                               <button
                                 type="button"
                                 onClick={() => handleDeleteMessage(m.id)}
-                                title="Delete message"
+                                aria-label="Delete message" title="Delete message"
                                 className="hover:text-red-400"
                               >
                                 <Trash2 className="h-3 w-3" />
@@ -588,7 +636,7 @@ export function DriverSocialPanel({
                               <button
                                 type="button"
                                 onClick={() => setReportingMsgId(m.id)}
-                                title="Report message"
+                                aria-label="Report message" title="Report message"
                                 className="hover:text-amber-300"
                               >
                                 <ShieldAlert className="h-3 w-3" />
@@ -604,8 +652,8 @@ export function DriverSocialPanel({
                             type="text"
                             value={reportReason}
                             onChange={(e) => setReportReason(e.target.value)}
-                            placeholder="Reason for reporting this message..."
-                            className="flex-1 bg-black/60 px-2 py-1 text-xs text-white"
+                            aria-label="Reason for reporting this message" placeholder="Reason for reporting this message..."
+                            className="min-w-0 flex-1 bg-black/60 px-2 py-1 text-xs text-white"
                           />
                           <button
                             type="button"
@@ -638,9 +686,9 @@ export function DriverSocialPanel({
                     type="text"
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
-                    placeholder={`Message ${activeConv.other_driver.racing_name}...`}
+                    aria-label="Message" placeholder={`Message ${activeConv.other_driver.racing_name}...`}
                     maxLength={2000}
-                    className="flex-1 border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-white"
+                    className="min-w-0 flex-1 border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-white"
                   />
                   <button
                     type="submit"

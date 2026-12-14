@@ -13,6 +13,8 @@ export default function EmailUnsubscribePage() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   useEffect(() => {
     const t =
@@ -37,30 +39,37 @@ export default function EmailUnsubscribePage() {
       .finally(() => setLoading(false));
   }, []);
 
-  async function savePreferences() {
-    if (!token) return;
+  async function updatePreferences(unsubscribe: boolean) {
+    if (!token || saving) return;
+    setSaving(true);
+    setSaveError(null);
     setStatusMsg(null);
-    const res = await fetch(`${PUBLIC_API_BASE}/public/email/preferences/${encodeURIComponent(token)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        subscribed_pit_shop: pitShop,
-        subscribed_community_events: community,
-      }),
-    });
-    if (res.ok) setStatusMsg("Your email category preferences have been updated.");
-  }
-
-  async function unsubscribeAll() {
-    if (!token) return;
-    setStatusMsg(null);
-    const res = await fetch(`${PUBLIC_API_BASE}/public/email/unsubscribe/${encodeURIComponent(token)}`, {
-      method: "POST",
-    });
-    if (res.ok) {
-      setPitShop(false);
-      setCommunity(false);
-      setStatusMsg("You have been unsubscribed from all ASRT email lists.");
+    try {
+      const action = unsubscribe ? "unsubscribe" : "preferences";
+      const res = await fetch(`${PUBLIC_API_BASE}/public/email/${action}/${encodeURIComponent(token)}`, {
+        method: unsubscribe ? "POST" : "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: unsubscribe ? undefined : JSON.stringify({
+          subscribed_pit_shop: pitShop,
+          subscribed_community_events: community,
+        }),
+      });
+      if (!res.ok) {
+        const result = await res.json().catch(() => null);
+        setSaveError(typeof result?.detail === "string" ? result.detail : "Could not save preferences. Please try again.");
+        return;
+      }
+      if (unsubscribe) {
+        setPitShop(false);
+        setCommunity(false);
+      }
+      setStatusMsg(unsubscribe || (!pitShop && !community)
+        ? "You have been unsubscribed from all ASRT email lists."
+        : "Your email category preferences have been updated.");
+    } catch {
+      setSaveError("Could not reach ASRT. Check your connection and try again.");
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -76,7 +85,7 @@ export default function EmailUnsubscribePage() {
           ) : error ? (
             <p className="mt-4 text-sm text-red-400">{error}</p>
           ) : (
-            <div className="mt-4 space-y-4 text-sm">
+            <fieldset disabled={saving} className="mt-4 space-y-4 text-sm">
               <p className="font-mono text-xs text-asrt-muted">Subscriber: {email}</p>
               <label className="flex items-center gap-2 text-white">
                 <input
@@ -96,28 +105,29 @@ export default function EmailUnsubscribePage() {
                 />
                 <span>ASRT / Discord &amp; Events (races &amp; announcements)</span>
               </label>
+              {saveError && <p role="alert" className="text-sm text-red-400">{saveError}</p>}
               {statusMsg && (
-                <p className="border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200">
+                <p role="status" className="border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200">
                   {statusMsg}
                 </p>
               )}
               <div className="flex flex-wrap gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={savePreferences}
+                  onClick={() => updatePreferences(false)}
                   className="asrt-panel-chamfer bg-asrt-accent px-5 py-2.5 font-mono text-xs font-semibold uppercase text-white"
                 >
                   Save Preferences
                 </button>
                 <button
                   type="button"
-                  onClick={unsubscribeAll}
+                  onClick={() => updatePreferences(true)}
                   className="border border-red-500/40 px-4 py-2.5 font-mono text-xs uppercase text-red-300"
                 >
                   Unsubscribe From All
                 </button>
               </div>
-            </div>
+            </fieldset>
           )}
           <div className="mt-6 border-t border-white/10 pt-4">
             <Link href="/" className="font-mono text-xs uppercase text-asrt-accent hover:underline">

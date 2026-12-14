@@ -120,6 +120,10 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-asrt_app}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required}@postgres:5432/${POSTGRES_DB:-asrt_platform}
       DATABASE_URL_SYNC: postgresql+psycopg://${POSTGRES_USER:-asrt_app}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required}@postgres:5432/${POSTGRES_DB:-asrt_platform}
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD required}@redis:6379/0
+      SHARED_RATE_LIMIT_ENABLED: "true"
+      CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:-}
+      DISCORD_APPLICATION_ID: ${DISCORD_APPLICATION_ID:-}
+      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set to a strong 64-char secret in .env}
       FRONTEND_URL: https://${ASRT_DOMAIN:?ASRT_DOMAIN required}
       BACKEND_URL: https://${ASRT_DOMAIN:?ASRT_DOMAIN required}
@@ -127,6 +131,7 @@ services:
       STEAM_OPENID_REALM: https://${ASRT_DOMAIN:?ASRT_DOMAIN required}
       STEAM_OPENID_RETURN_URL: https://${ASRT_DOMAIN:?ASRT_DOMAIN required}/api/v1/auth/steam/callback
       STEAM_WEB_API_KEY: ${STEAM_WEB_API_KEY:-}
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
       DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
       DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
       DISCORD_REDIRECT_URI: https://${ASRT_DOMAIN:?ASRT_DOMAIN required}/api/v1/auth/discord/callback
@@ -165,9 +170,19 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-asrt_app}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required}@postgres:5432/${POSTGRES_DB:-asrt_platform}
       DATABASE_URL_SYNC: postgresql+psycopg://${POSTGRES_USER:-asrt_app}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required}@postgres:5432/${POSTGRES_DB:-asrt_platform}
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD required}@redis:6379/0
+      SHARED_RATE_LIMIT_ENABLED: "true"
+      CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:-}
+      DISCORD_APPLICATION_ID: ${DISCORD_APPLICATION_ID:-}
+      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY required}
       CORS_ORIGINS: https://${ASRT_DOMAIN:?ASRT_DOMAIN required}
+      FRONTEND_URL: https://${ASRT_DOMAIN:?ASRT_DOMAIN required}
+      BACKEND_URL: https://${ASRT_DOMAIN:?ASRT_DOMAIN required}
+      STEAM_WEB_API_KEY: ${STEAM_WEB_API_KEY:-}
+    healthcheck:
+      disable: true
     networks:
+      - asrt_edge
       - asrt_data
     mem_limit: 256m
     cpus: 0.20

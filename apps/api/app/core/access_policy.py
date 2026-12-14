@@ -53,7 +53,7 @@ class AccessContext:
 
 @dataclass(frozen=True)
 class DiscordMembershipVerification:
-    status: Literal["not_connected", "verification_required", "verified", "expired"]
+    status: Literal["not_connected", "verification_required", "verified", "expired", "not_in_server", "unavailable", "revoked"]
     verified_at: datetime | None = None
     expires_at: datetime | None = None
 
@@ -82,15 +82,27 @@ def get_discord_membership_verification(
     if not (driver.discord_user_id or "").strip():
         return DiscordMembershipVerification("not_connected")
     verified_at = provider_time_utc(driver.discord_server_verified_at)
+    if not driver.discord_server_member_verified and driver.discord_membership_issue in ("not_in_server", "unavailable", "revoked"):
+        return DiscordMembershipVerification(driver.discord_membership_issue, verified_at)
     now = now if now is not None else datetime.now(timezone.utc)
     if verified_at is None or verified_at > now:
         return DiscordMembershipVerification("verification_required")
     if not driver.discord_server_member_verified:
         return DiscordMembershipVerification("verification_required", verified_at)
 
-    expires_at = verified_at + timedelta(hours=max(1, ttl_hours))
+    expires_at = verified_at + timedelta(hours=min(168, max(1, ttl_hours)))
     status = "expired" if now >= expires_at else "verified"
     return DiscordMembershipVerification(status, verified_at, expires_at)
+
+
+def can_preview_driver_directory(user: User | None) -> bool:
+    """Directory moderation is a separate grant, never proof of membership."""
+    return bool(
+        user and user.is_active and (
+            user.role == "owner"
+            or (user.role in ("admin", "steward") and "drivers:moderate" in (user.permissions_json or []))
+        )
+    )
 
 
 def evaluate_access_context(
@@ -103,8 +115,7 @@ def evaluate_access_context(
     if user is None or not user.is_active:
         return AccessContext(state="guest", user=None, driver=None, is_staff=False)
 
-    if allow_staff_preview and user.role in ("owner", "admin", "steward"):
-        return AccessContext(state="verified_member", user=user, driver=driver, is_staff=True)
+    preview = allow_staff_preview and can_preview_driver_directory(user)
 
     # STATE C strictly requires Steam identity AND fresh, authorised ASRT Discord server
     # membership verification tied to a currently linked Discord User ID.
@@ -120,18 +131,18 @@ def evaluate_access_context(
                 state="verified_member",
                 user=user,
                 driver=driver,
-                is_staff=False,
+                is_staff=preview,
                 verification_stale=False,
             )
         return AccessContext(
             state="steam_only",
             user=user,
             driver=driver,
-            is_staff=False,
+            is_staff=preview,
             verification_stale=driver.discord_server_member_verified,
         )
 
-    return AccessContext(state="steam_only", user=user, driver=driver, is_staff=False)
+    return AccessContext(state="steam_only", user=user, driver=driver, is_staff=preview)
 
 
 async def resolve_access_context(
@@ -195,6 +206,12 @@ async def require_verified_member_access(
             },
         )
     return ctx
+
+
+async def require_directory_access(ctx: AccessContext = Depends(get_access_context)) -> AccessContext:
+    if ctx.is_staff:
+        return ctx
+    return await require_verified_member_access(ctx)
 
 
 async def get_pit_shop_visibility(

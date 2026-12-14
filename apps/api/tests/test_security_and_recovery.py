@@ -350,13 +350,13 @@ def test_alembic_renders_postgres_migrations_with_url_encoded_password():
     assert "pit_shop_public_enabled boolean default true" in sql
 
 
-def test_clean_alembic_migration_all_25_tables_and_isolated_backup_restore(tmp_path: Path):
+def test_clean_alembic_migration_all_tables_and_isolated_backup_restore(tmp_path: Path):
     """
     1. Runs Alembic upgrade head on a brand-new empty SQLite database.
-    2. Verifies all 25 application tables are created.
+    2. Verifies all mapped application tables are created.
     3. Inserts a verification row, performs a real SQL dump + SHA-256 checksum,
        and restores into a completely separate isolated verification database.
-    4. Asserts all 25 tables and the verification row survive restoration intact.
+    4. Asserts all mapped tables and the verification row survive restoration intact.
     """
     api_dir = Path(__file__).resolve().parents[1]
     fresh_db = tmp_path / "fresh_migrated.db"
@@ -366,9 +366,9 @@ def test_clean_alembic_migration_all_25_tables_and_isolated_backup_restore(tmp_p
         "DATABASE_URL_SYNC": f"sqlite:///{fresh_db.as_posix()}",
     }
 
-    alembic_exe = Path(sys.executable).parent / "alembic.exe"
+    from app.models import Base
     proc = subprocess.run(
-        [str(alembic_exe), "upgrade", "head"],
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=str(api_dir),
         env=env,
         capture_output=True,
@@ -385,7 +385,7 @@ def test_clean_alembic_migration_all_25_tables_and_isolated_backup_restore(tmp_p
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != 'alembic_version';"
         ).fetchall()
     }
-    assert len(tables) == 47, f"Expected 47 tables, found {len(tables)}: {sorted(tables)}"
+    assert tables == set(Base.metadata.tables)
     assert {"discord_role_mappings", "discord_integration_state"}.issubset(tables)
 
     # Insert test marker row & dump SQL backup

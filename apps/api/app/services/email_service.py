@@ -19,14 +19,14 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 import logging
 import smtplib
+import ssl
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
 from app.core.crypto import decrypt_secret
-from app.models.content import NewsletterSubscriber
-from app.models.email_system import EmailCampaign, EmailDeliveryLog, EmailSenderConfig
+from app.models.email_system import EmailCampaign, EmailSenderConfig
+from app.services.notifications import queue_campaign
 
 logger = logging.getLogger("asrt.email")
 
@@ -57,7 +57,7 @@ def _send_smtp_sync(
 
     try:
         if port == 465:
-            with smtplib.SMTP_SSL(host, port, timeout=12) as server:
+            with smtplib.SMTP_SSL(host, port, timeout=12, context=ssl.create_default_context()) as server:
                 if username and password:
                     server.login(username, password)
                 server.send_message(msg)
@@ -65,15 +65,15 @@ def _send_smtp_sync(
             with smtplib.SMTP(host, port, timeout=12) as server:
                 server.ehlo()
                 if use_tls:
-                    server.starttls()
+                    server.starttls(context=ssl.create_default_context())
                     server.ehlo()
                 if username and password:
                     server.login(username, password)
                 server.send_message(msg)
         return True, ""
     except Exception as exc:
-        logger.warning("SMTP send failed (%s): %s", type(exc).__name__, exc)
-        return False, f"{type(exc).__name__}: {exc}"
+        logger.warning("SMTP send failed (%s)", type(exc).__name__)
+        return False, f"SMTP handoff failed ({type(exc).__name__})."
 
 
 async def send_via_sender_config(
@@ -90,6 +90,8 @@ async def send_via_sender_config(
             f"Sender '{sender.display_name}' is not configured with an SMTP host and sender address yet.",
         )
 
+    if sender.smtp_port != 465 and not sender.use_tls and (sender.smtp_username or sender.encrypted_smtp_password):
+        return False, "Authenticated SMTP requires TLS."
     password = ""
     if sender.encrypted_smtp_password:
         try:
@@ -144,6 +146,9 @@ async def run_sender_test_delivery(
     if ok:
         sender.is_verified = True
         sender.verified_at = now
+    else:
+        sender.is_active = sender.is_verified = False
+        sender.verified_at = None
     await db.commit()
     return ok, err
 
@@ -158,6 +163,12 @@ async def dispatch_approved_campaign(db: AsyncSession, campaign: EmailCampaign) 
             f"Campaign must be owner-approved before sending (current status: '{campaign.status}')."
         )
 
+    if campaign.status == "scheduled":
+        from app.models.racing import racing_time_utc
+
+        if not campaign.scheduled_for or racing_time_utc(campaign.scheduled_for) > datetime.now(timezone.utc):
+            raise ValueError("This scheduled campaign is not due yet.")
+
     sender = (
         await db.execute(
             select(EmailSenderConfig).where(EmailSenderConfig.sender_key == campaign.sender_key)
@@ -168,61 +179,7 @@ async def dispatch_approved_campaign(db: AsyncSession, campaign: EmailCampaign) 
             f"Sender identity '{campaign.sender_key}' must be verified (via real SMTP test) and active before dispatching campaigns."
         )
 
-    query = select(NewsletterSubscriber).where(
-        NewsletterSubscriber.consent_given.is_(True),
-        NewsletterSubscriber.is_verified.is_(True),
-        NewsletterSubscriber.unsubscribed_at.is_(None),
-    )
-    if campaign.audience_filter == "pit_shop_verified":
-        query = query.where(NewsletterSubscriber.subscribed_pit_shop.is_(True))
-    elif campaign.audience_filter == "community_verified":
-        query = query.where(NewsletterSubscriber.subscribed_community_events.is_(True))
-
-    subscribers = (await db.execute(query)).scalars().all()
-    settings = get_settings()
-    frontend_base = settings.frontend_url.rstrip("/")
-
-    campaign.status = "sending"
-    campaign.total_recipients = len(subscribers)
-    campaign.sent_count = 0
-    campaign.failed_count = 0
-    await db.flush()
-
-    now = datetime.now(timezone.utc)
-    for sub in subscribers:
-        unsub_url = f"{frontend_base}/email/unsubscribe?token={sub.unsubscribe_token}"
-        footer_text = f"\n\n---\nManage preferences or unsubscribe: {unsub_url}"
-        footer_html = (
-            f"<hr style='border:0;border-top:1px solid #262a33;margin:24px 0'/>"
-            f"<p style='font-size:12px;color:#8e96a4'>"
-            f"<a href='{unsub_url}' style='color:#e10600'>Manage Email Preferences / Unsubscribe</a></p>"
-        )
-        ok, err = await send_via_sender_config(
-            sender,
-            to_email=sub.email,
-            subject=campaign.subject,
-            body_text=(campaign.body_text or "") + footer_text,
-            body_html=(campaign.body_html or f"<p>{campaign.body_text}</p>") + footer_html,
-        )
-        db.add(
-            EmailDeliveryLog(
-                campaign_id=campaign.id,
-                subscriber_id=sub.id,
-                recipient_email=sub.email,
-                sender_key=campaign.sender_key,
-                status="sent" if ok else "failed",
-                error_message="" if ok else err,
-                attempt_count=1,
-                sent_at=now if ok else None,
-            )
-        )
-        if ok:
-            campaign.sent_count += 1
-        else:
-            campaign.failed_count += 1
-
-    campaign.sent_at = now
-    campaign.status = "sent" if (campaign.failed_count == 0 or campaign.sent_count > 0) else "failed"
+    await queue_campaign(db, campaign)
     await db.commit()
     await db.refresh(campaign)
     return campaign
@@ -233,7 +190,7 @@ async def run_due_email_campaigns_pass(db: AsyncSession) -> int:
     now = datetime.now(timezone.utc)
     due = (
         await db.execute(
-            select(EmailCampaign).where(
+            select(EmailCampaign.id).where(
                 EmailCampaign.status == "scheduled",
                 EmailCampaign.approved_by_user_id.is_not(None),
                 EmailCampaign.scheduled_for.is_not(None),
@@ -242,10 +199,14 @@ async def run_due_email_campaigns_pass(db: AsyncSession) -> int:
         )
     ).scalars().all()
     dispatched = 0
-    for camp in due:
+    for campaign_id in due:
         try:
+            camp = await db.get(EmailCampaign, campaign_id)
+            if not camp:
+                continue
             await dispatch_approved_campaign(db, camp)
             dispatched += 1
         except Exception as exc:
-            logger.warning("Scheduled email campaign %s skipped/failed: %s", camp.id, exc)
+            await db.rollback()
+            logger.warning("Scheduled email campaign %s skipped/failed (%s)", campaign_id, type(exc).__name__)
     return dispatched

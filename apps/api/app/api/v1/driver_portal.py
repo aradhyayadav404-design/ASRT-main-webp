@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.access_policy import (
+    can_preview_driver_directory,
     evaluate_access_context,
     get_discord_membership_verification,
     is_steam_identity_verified,
@@ -18,9 +19,11 @@ from app.core.access_policy import (
 )
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import clear_session_cookie, get_current_user
+from app.core.security import clear_session_cookie, get_current_user, get_optional_current_user
 from app.core.uploads import validate_upload
 from app.models.cms import MediaAsset
+from app.models.content import NewsletterSubscriber
+from app.models.notifications import DriverEmailChallenge
 from app.models.drivers import (
     DriverNotification,
     DriverProfile,
@@ -30,10 +33,13 @@ from app.models.drivers import (
 )
 from app.models.racing import SEATED_ENTRY_STATUSES, EventEntry, RaceResult, RacingEvent, racing_time_utc
 from app.models.users import User
+from app.services.notifications import race_notice
 from app.services.racing_eligibility import lock_racing_event, racing_registration_block_reason
+from app.services.steam import steam_reconnect_hash
 from app.services.sim_sync import (
     STEAM_SIMULATOR_APPIDS,
     iracing_adapter,
+    is_eligible_for_directory,
     sync_driver_steam_simulators,
 )
 from app.schemas.driver_portal import (
@@ -242,7 +248,7 @@ async def get_driver_dashboard(
         "profile": DriverProfileSelfOut.model_validate(driver).model_dump(mode="json"),
         "simulators": [
             DriverSimulatorOut.model_validate(s).model_dump(mode="json")
-            for s in driver.simulators
+            for s in driver.simulators if is_eligible_for_directory(s, s.simulator)
         ],
         "sync_jobs": [
             {
@@ -253,7 +259,7 @@ async def get_driver_dashboard(
                 "games_detected": j.games_detected,
                 "details": j.details_json,
                 "error_message": j.error_message,
-                "created_at": j.created_at.isoformat(),
+                "created_at": provider_time_utc(j.created_at),
             }
             for j in sync_jobs_rows
         ],
@@ -343,7 +349,8 @@ async def save_onboarding_progress(
         driver.experience_level = payload.experience_level.strip()[:64]
     if payload.preferred_classes is not None:
         driver.preferred_classes_json = [c.strip()[:48] for c in payload.preferred_classes if c.strip()]
-    if payload.discord_username is not None:
+    # A connected Discord identity is writable only by the verified provider.
+    if payload.discord_username is not None and not driver.discord_user_id:
         driver.discord_username = payload.discord_username.strip()[:120] or None
     if payload.social_links is not None:
         driver.social_links_json = _clean_social_links(payload.social_links)
@@ -406,6 +413,12 @@ async def save_onboarding_progress(
     if payload.is_public is not None:
         # Public visibility requires explicit profile_display_consent
         driver.is_public = bool(payload.is_public and driver.profile_display_consent)
+    if not driver.profile_display_consent:
+        driver.is_public = False
+        driver.share_discord_with_members = False
+        driver.share_steam_with_members = False
+    if not driver.stats_display_consent:
+        driver.show_stats_publicly = False
 
     driver.onboarding_step = payload.step
     if payload.complete:
@@ -482,7 +495,7 @@ async def update_driver_profile(
             }
             for a in payload.achievements
         ]
-    if payload.discord_username is not None:
+    if payload.discord_username is not None and not driver.discord_user_id:
         driver.discord_username = payload.discord_username.strip()[:120] or None
 
     await db.commit()
@@ -508,9 +521,11 @@ async def upload_driver_avatar(
 
     settings = get_settings()
     upload_dir = Path(settings.media_local_root) / "drivers"
-    upload_dir.mkdir(parents=True, exist_ok=True)
     target = upload_dir / safe_name
-    target.write_bytes(content)
+    in_database = settings.media_storage_backend == "database"
+    if not in_database:
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
 
     public_url = f"/api/v1/driver/media/{safe_name}"
     asset = MediaAsset(
@@ -518,7 +533,8 @@ async def upload_driver_avatar(
         original_filename=Path(file.filename or safe_name).name[:255],
         mime_type=(file.content_type or "image/png")[:100],
         byte_size=len(content),
-        storage_path=str(target),
+        storage_path=f"database:drivers/{safe_name}" if in_database else str(target),
+        payload=content if in_database else None,
         public_url=public_url,
         folder="drivers",
         alt_text=f"{driver.racing_name} uploaded photo",
@@ -539,15 +555,39 @@ async def upload_driver_avatar(
 
 
 @router.get("/media/{filename}")
-async def serve_driver_media(filename: str):
-    """Safely serves validated uploaded driver image files (prevents path traversal)."""
+async def serve_driver_media(
+    filename: str,
+    user: User | None = Depends(get_optional_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Only the current, consented avatar is public. Private uploads remain restricted."""
     if not SAFE_FILENAME_RE.match(filename):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found.")
+    driver = await db.scalar(select(DriverProfile).where(
+        DriverProfile.avatar_url == f"/api/v1/driver/media/{filename}"
+    ))
+    if driver is None:
+        raise HTTPException(status_code=404, detail="Media not found.")
+    if not (user and (driver.user_id == user.id or can_preview_driver_directory(user))):
+        if not (
+            driver.is_public and driver.profile_display_consent and driver.approval_status == "approved"
+            and (not driver.user_id or await db.scalar(select(User.is_active).where(User.id == driver.user_id)))
+        ):
+            raise HTTPException(status_code=404, detail="Media not found.")
     settings = get_settings()
     target = Path(settings.media_local_root) / "drivers" / filename
+    if not target.is_file() and driver.avatar_media_id:
+        saved = (await db.execute(select(MediaAsset.payload, MediaAsset.mime_type).where(
+            MediaAsset.id == driver.avatar_media_id,
+            MediaAsset.folder == "drivers",
+            MediaAsset.filename == filename,
+            MediaAsset.payload.is_not(None),
+        ))).first()
+        if saved:
+            return Response(saved.payload, media_type=saved.mime_type, headers={"Cache-Control": "private, no-store"})
     if not target.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found.")
-    return FileResponse(target)
+    return FileResponse(target, headers={"Cache-Control": "private, no-store"})
 
 
 @router.put("/simulators", response_model=DriverSimulatorOut)
@@ -568,7 +608,7 @@ async def upsert_driver_simulator(
             stats["experience_notes"] = payload.experience_notes
         existing.stats_json = stats
         # Preserve admin/external verification if already verified; otherwise self_declared
-        if existing.verification_status != "verified":
+        if existing.verification_status not in ("provider_verified", "admin_verified", "verified"):
             existing.verification_status = "self_declared"
             existing.verification_source = "Driver Self-Declared"
         row = existing
@@ -644,7 +684,7 @@ async def trigger_steam_simulator_sync(
         "iracing_status": iracing_adapter.get_status(),
         "simulators": [
             DriverSimulatorOut.model_validate(s).model_dump(mode="json")
-            for s in refreshed_sims
+            for s in refreshed_sims if is_eligible_for_directory(s, s.simulator)
         ],
     }
 
@@ -665,17 +705,10 @@ async def toggle_no_hesi_activity_tag(
     """
     driver = await _get_driver_for_user(user, db)
     ac_row = next((s for s in driver.simulators if s.simulator.lower() == "ac"), None)
+    if payload.enabled and (ac_row is None or not is_eligible_for_directory(ac_row, "ac")):
+        raise HTTPException(status_code=400, detail="Verify Assetto Corsa before adding the No Hesi activity.")
     if ac_row is None:
-        if not payload.enabled:
-            return {"simulator": "ac", "no_hesi_enabled": False}
-        ac_row = DriverSimulatorProfile(
-            driver_id=driver.id,
-            simulator="ac",
-            verification_status="self_declared",
-            verification_source="Driver Portal (Assetto Corsa / No Hesi)",
-            activity_tags_json=["no_hesi"],
-        )
-        db.add(ac_row)
+        return {"simulator": "ac", "no_hesi_enabled": False}
     else:
         tags = [str(t).lower() for t in (ac_row.activity_tags_json or []) if str(t).lower() != "no_hesi"]
         if payload.enabled:
@@ -701,11 +734,20 @@ class SteamUnlinkRequest(BaseModel):
 @router.post("/providers/steam/unlink")
 async def unlink_steam_provider(
     payload: SteamUnlinkRequest,
+    response: Response,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Safely unlinks Steam provider metadata and optionally clears stored Steam playtime."""
+    """Remove provider data and revoke all sessions, retaining a login-only recovery digest."""
     driver = await _get_driver_for_user(user, db)
+    if not is_steam_identity_verified(driver):
+        raise HTTPException(status_code=409, detail="No verified Steam account to disconnect.")
+    driver.steam_reconnect_hash = steam_reconnect_hash(driver.steam_id_64)
+    driver.steam_profile_imported_at = None
+    driver.share_steam_with_members = False
+    if driver.avatar_url == driver.steam_avatar_url:
+        driver.avatar_url = ""
+    driver.is_public = False
     driver.steam_id_64 = None
     driver.steam_verified_at = None
     driver.steam_profile_url = None
@@ -713,23 +755,29 @@ async def unlink_steam_provider(
     driver.steam_avatar_url = ""
     driver.steam_import_source = "unlinked"
 
-    if payload.clear_stored_playtime:
-        for s in driver.simulators:
-            if s.simulator.lower() in STEAM_SIMULATOR_APPIDS:
-                s.ownership_detected = False
-                s.lifetime_minutes = None
-                s.recent_2w_minutes = None
-                s.last_played_at = None
-                s.sync_status = "unlinked"
-                if s.verification_status == "provider_verified":
-                    s.verification_status = "self_declared"
-                    s.verification_source = "Steam Unlinked"
+    for s in driver.simulators:
+        if s.simulator.lower() in STEAM_SIMULATOR_APPIDS:
+            s.ownership_detected = False
+            s.lifetime_minutes = None
+            s.recent_2w_minutes = None
+            s.last_played_at = None
+            s.current_playing = None
+            s.last_synced_at = None
+            s.sync_status = "unlinked"
+            if s.verification_status == "provider_verified":
+                s.verification_status = "unavailable"
+                s.verification_source = None
 
+    await db.execute(delete(DriverProviderSyncJob).where(
+        DriverProviderSyncJob.driver_id == driver.id, DriverProviderSyncJob.provider == "steam_library"
+    ))
+    user.session_version += 1
     await db.commit()
+    clear_session_cookie(response)
     return {
         "status": "unlinked",
-        "cleared_playtime": payload.clear_stored_playtime,
-        "message": "Steam provider has been unlinked cleanly from your ASRT profile.",
+        "cleared_playtime": True,
+        "message": "Steam disconnected. Sign in again with the same Steam account to restore this profile.",
     }
 
 
@@ -742,6 +790,12 @@ async def update_privacy_settings(
     driver = await _get_driver_for_user(user, db)
     now = datetime.now(timezone.utc)
 
+    if payload.share_steam_with_members is not None:
+        driver.share_steam_with_members = payload.share_steam_with_members
+        driver.consent_recorded_at = now
+    if payload.share_discord_with_members is not None:
+        driver.share_discord_with_members = payload.share_discord_with_members
+        driver.consent_recorded_at = now
     if payload.profile_display_consent is not None:
         driver.profile_display_consent = payload.profile_display_consent
         driver.consent_recorded_at = now
@@ -767,6 +821,8 @@ async def update_privacy_settings(
     # Enforce invariant: revoking consent automatically hides public display
     if not driver.profile_display_consent:
         driver.is_public = False
+        driver.share_discord_with_members = False
+        driver.share_steam_with_members = False
     if not driver.stats_display_consent:
         driver.show_stats_publicly = False
 
@@ -785,6 +841,9 @@ async def unlink_discord_account(
     driver.discord_username = None
     driver.discord_avatar_url = ""
     driver.discord_linked_at = None
+    driver.share_discord_with_members = False
+    driver.discord_notify_enabled = False
+    driver.discord_membership_issue = ""
     # Fail closed immediately: unlinking Discord revokes verified server-member access!
     driver.discord_server_member_verified = False
     driver.discord_server_verified_at = None
@@ -935,18 +994,15 @@ async def register_for_event(
         status=entry_status,
     )
     db.add(entry)
-    db.add(
-        DriverNotification(
-            driver_id=driver.id,
-            category="racing",
-            title=f"Event Registration: {evt.title}"[:180],
-            message=(
-                f"You've joined the waitlist for {evt.title}."
-                if entry_status == "waitlist"
-                else f"You're registered for {evt.title}."
-            ),
-            link_href=f"/drivers/portal?tab=events&event={evt.id}",
-        )
+    await db.flush()
+    await race_notice(
+        db, evt, [driver.id], audience=entry_status, key=entry.id,
+        title=f"Event Registration: {evt.title}"[:180],
+        message=(
+            f"You've joined the waitlist for {evt.title}."
+            if entry_status == "waitlist"
+            else f"You're registered for {evt.title}."
+        ),
     )
     await db.commit()
     await db.refresh(entry)
@@ -1028,6 +1084,7 @@ async def export_driver_personal_data(
 ):
     """Exports all personal ASRT driver data in portable JSON format."""
     driver = await _get_driver_for_user(user, db)
+    social_access = evaluate_access_context(user, driver, allow_staff_preview=False).state == "verified_member"
     entries = (
         await db.execute(select(EventEntry).where(EventEntry.driver_id == driver.id))
     ).scalars().all()
@@ -1035,8 +1092,13 @@ async def export_driver_personal_data(
         await db.execute(select(RaceResult).where(RaceResult.driver_id == driver.id))
     ).scalars().all()
 
+    sub = await db.scalar(select(NewsletterSubscriber).where(NewsletterSubscriber.linked_driver_id == driver.id))
     return {
         "exported_at": datetime.now(timezone.utc).isoformat(),
+        "email_preferences": {
+            "email": sub.email, "community": sub.subscribed_community_events,
+            "pit_shop": sub.subscribed_pit_shop, "consent_recorded_at": sub.consent_timestamp,
+        } if sub else None,
         "account": {
             "user_id": user.id,
             "display_name": user.display_name,
@@ -1077,7 +1139,7 @@ async def export_driver_personal_data(
         ],
         "notifications": [
             DriverNotificationOut.model_validate(n).model_dump(mode="json")
-            for n in driver.notifications
+            for n in driver.notifications if social_access or n.category != "social"
         ],
     }
 
@@ -1101,8 +1163,33 @@ async def delete_driver_account(
 
     driver = await _get_driver_for_user(user, db)
     driver.is_public = False
+    driver.profile_display_consent = False
+    driver.stats_display_consent = False
+    driver.share_discord_with_members = False
+    driver.share_steam_with_members = False
+    driver.discord_notify_enabled = False
+    driver.discord_membership_issue = ""
+    driver.steam_reconnect_hash = None
+    driver.steam_verified_at = None
+    driver.steam_profile_imported_at = None
+    driver.steam_import_source = ""
+    driver.avatar_media_id = None
+    driver.approved_portrait_media_id = None
+    driver.car_number = None
+    driver.slug = f"deleted-{driver.id}"
+    await db.execute(delete(DriverEmailChallenge).where(DriverEmailChallenge.driver_id == driver.id))
+    await db.execute(delete(NewsletterSubscriber).where(NewsletterSubscriber.linked_driver_id == driver.id))
+    await db.execute(delete(DriverSimulatorProfile).where(DriverSimulatorProfile.driver_id == driver.id))
+    await db.execute(delete(DriverProviderSyncJob).where(DriverProviderSyncJob.driver_id == driver.id))
     driver.is_featured = False
     driver.is_sim_shepherd = False
+    driver.sim_shepherd_role = None
+    driver.experience_level = ""
+    driver.preferred_classes_json = []
+    driver.approval_notes = ""
+    driver.show_stats_publicly = False
+    driver.show_country_publicly = False
+    driver.show_real_name_publicly = False
     driver.real_name = None
     driver.bio = ""
     driver.country_code = ""
@@ -1123,6 +1210,7 @@ async def delete_driver_account(
     driver.racing_name = f"Deleted Driver {driver.id[:6]}"
     driver.approval_status = "rejected"
     user.is_active = False
+    user.session_version += 1
     user.display_name = driver.racing_name
 
     await db.commit()

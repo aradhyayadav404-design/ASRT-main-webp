@@ -50,7 +50,7 @@ class NewsletterSubscriber(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     subscribed_community_events: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     source_path: Mapped[str] = mapped_column(String(200), default="", nullable=False)
     linked_driver_id: Mapped[Optional[str]] = mapped_column(
-        String(36), ForeignKey("driver_profiles.id", ondelete="SET NULL"), nullable=True
+        String(36), ForeignKey("driver_profiles.id", ondelete="SET NULL"), nullable=True, index=True
     )
     unsubscribe_token: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
     unsubscribed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

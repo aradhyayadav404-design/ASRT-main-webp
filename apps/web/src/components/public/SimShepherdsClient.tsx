@@ -19,7 +19,7 @@ import { usePlatformSession } from "@/components/layout/OwnerPreviewContext";
 import { DiscordLogo } from "@/components/ui/BrandLogos";
 import { PUBLIC_API_BASE } from "@/lib/api";
 import { resolveApiMediaUrl } from "@/lib/driver-api";
-import type { DriverCard } from "@/types/platform";
+import type { DriverCard, HomePagePayload } from "@/types/platform";
 
 const SIM_FILTERS = [
   { key: "all", label: "All 4 Sim Titles" },
@@ -29,13 +29,16 @@ const SIM_FILTERS = [
   { key: "ac", label: "Assetto Corsa" },
 ];
 
-export function SimShepherdsClient() {
+export function SimShepherdsClient({home}: {home:HomePagePayload}) {
+  const copy = home.page.sections.find(s => s.section_key === "sim_shepherds")?.content_json || {};
+  const events = home.upcoming_events.filter(e => e.eligibility === "sim_shepherd");
+  const articles = home.latest_news.filter(a => a.category.toLowerCase().includes("sim shepherd"));
   const { realSession } = usePlatformSession();
   const [drivers, setDrivers] = useState<DriverCard[]>([]);
   const [sim, setSim] = useState("all");
   const [loading, setLoading] = useState(true);
 
-  const discordInviteUrl = realSession?.discord_invite_url?.trim() || "";
+  const discordInviteUrl = home.brand.discord_invite_url?.trim() || realSession?.discord_invite_url?.trim() || "";
   const hasDiscordInvite = /^https:\/\/(discord\.gg|discord\.com\/invite|discordapp\.com\/invite)\//i.test(
     discordInviteUrl
   );
@@ -66,7 +69,7 @@ export function SimShepherdsClient() {
       <section className="relative overflow-hidden border-b border-white/[0.08] py-20 lg:py-24">
         <div aria-hidden="true" className="pointer-events-none absolute inset-0">
           <img
-            src="/images/asrt-sim-shepherds.jpg"
+            src={resolveApiMediaUrl(String(copy.team_visual_url || "/images/asrt-sim-shepherds.jpg"))}
             alt=""
             className="h-full w-full object-cover object-center opacity-45"
           />
@@ -85,10 +88,7 @@ export function SimShepherdsClient() {
                 Sim Shepherds
               </h1>
               <p className="mt-4 max-w-3xl text-base leading-relaxed text-asrt-muted sm:text-lg">
-                Sim Shepherds is <strong className="text-white">ASRT&apos;s Official Competitive Division</strong>{" "}
-                — the structured racing wing of the ASRT.co Driver Network built for endurance
-                engineering, clean wheel-to-wheel stewarding standards, and international
-                multi-simulator competition.
+                {String(copy.description || "Sim Shepherds is ASRT’s competitive division for endurance and multi-simulator racing.")}
               </p>
             </div>
 
@@ -141,10 +141,8 @@ export function SimShepherdsClient() {
                 Multi-Simulator Operations
               </h2>
               <p className="mt-2 text-sm leading-relaxed text-asrt-muted">
-                Structured practice briefings, shared telemetry review, and endurance team entries
-                across <strong>Assetto Corsa Competizione</strong>, <strong>Le Mans Ultimate</strong>,{" "}
-                <strong>iRacing</strong>, and <strong>Assetto Corsa</strong> (including
-                organised community sessions).
+                {String(copy.activities || "Team briefings, telemetry review and endurance entries across ACC, Le Mans Ultimate, iRacing and Assetto Corsa.")}
+                {!!copy.divisions && <span className="mt-2 block text-white">{String(copy.divisions)}</span>}
               </p>
             </div>
 
@@ -157,21 +155,25 @@ export function SimShepherdsClient() {
                 Connected To Verified Drivers
               </h2>
               <p className="mt-2 text-sm leading-relaxed text-asrt-muted">
-                Every Sim Shepherds driver begins as a verified member of the ASRT.co Driver Network
-                (Steam OpenID + official ASRT Discord server). Team seats and the Discord Sim
-                Shepherd role are granted strictly after Owner/Team review.
+                {String(copy.eligibility || "Join with Steam, verify ASRT Discord membership and apply in the Driver Portal. Team seats require review.")}
               </p>
             </div>
           </div>
         </div>
       </section>
 
+      {(events.length > 0 || articles.length > 0) && <section className="mx-auto max-w-7xl space-y-3 px-5 pt-10">
+        <h2 className="font-display text-3xl font-bold uppercase">Division updates</h2>
+        {events.map(event => <Link key={event.id} className="block text-asrt-goldLight hover:underline" href={"/racing/" + event.slug}>{event.title} · Race briefing</Link>)}
+        {articles.map(article => <Link key={article.id} className="block text-asrt-goldLight hover:underline" href={"/news/" + article.slug}>{article.title}</Link>)}
+      </section>}
+
       {/* Live Approved Team Roster Across All 4 Official Simulators */}
       <section className="py-14 lg:py-16">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-6">
             <div>
-              <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-asrt-accent">
+              <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-asrt-goldLight">
                 Verified Competitive Lineup
               </p>
               <h2 className="mt-1 font-display text-3xl font-bold uppercase text-white">

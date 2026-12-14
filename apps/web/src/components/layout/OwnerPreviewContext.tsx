@@ -52,14 +52,14 @@ export function PlatformSessionProvider({ children }: { children: React.ReactNod
   const isRealOwner = Boolean(
     realSession?.authenticated &&
       realSession.user &&
-      (realSession.user.role === "owner" || realSession.user.role === "admin")
+      realSession.user.role === "owner"
   );
 
   const refreshSession = useCallback(async () => {
     try {
       const s = await driverApi.getSession();
       setRealSession(s);
-      if (!s.authenticated || !s.user || (s.user.role !== "owner" && s.user.role !== "admin")) {
+      if (!s.authenticated || !s.user || s.user.role !== "owner") {
         setPreviewModeState("owner");
         if (typeof window !== "undefined") {
           sessionStorage.removeItem(PREVIEW_MODE_KEY);

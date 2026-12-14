@@ -75,6 +75,7 @@ async def _create_driver_fixture(
             steam_verified_at=now,
             steam_import_source="steam_web_api",
             discord_user_id=discord_user_id,
+            share_discord_with_members=True,
             discord_username=discord_username,
             discord_linked_at=now if discord_linked else None,
             discord_server_member_verified=discord_server_member_verified,

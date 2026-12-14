@@ -33,12 +33,14 @@ from app.models.marketplace import (
     AffiliateClickEvent,
     AffiliateCommissionReport,
     CanonicalProduct,
+    ProductCategory,
     ProductMatchingReview,
     Retailer,
     RetailerImportJob,
     RetailerIntegration,
     RetailerOffer,
 )
+from app.models.notifications import DriverEmailChallenge, NotificationDelivery, NotificationJob
 from app.models.racing import (
     ChampionshipStanding,
     EventEntry,
@@ -96,6 +98,7 @@ __all__ = [
     "Retailer",
     "RetailerIntegration",
     "CanonicalProduct",
+    "ProductCategory",
     "RetailerOffer",
     "ProductMatchingReview",
     "RetailerImportJob",
@@ -104,4 +107,7 @@ __all__ = [
     "EmailSenderConfig",
     "EmailCampaign",
     "EmailDeliveryLog",
+    "DriverEmailChallenge",
+    "NotificationDelivery",
+    "NotificationJob",
 ]

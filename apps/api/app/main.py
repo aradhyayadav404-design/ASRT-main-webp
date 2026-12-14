@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import logging
 
 from fastapi import FastAPI, Request
@@ -7,6 +8,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.api.v1.router import api_router
+from app.api.v1.studio import router as studio_router
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal, engine
 from app.core.middleware import (
@@ -23,6 +25,8 @@ logging.basicConfig(
     level=getattr(logging, settings.asrt_log_level.upper(), logging.INFO),
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
+# Avoid logging provider URLs or authorization callback query parameters.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("asrt.api")
 
 
@@ -54,9 +58,20 @@ async def lifespan(_app: FastAPI):
     async with AsyncSessionLocal() as session:
         await ensure_structural_seed(session)
     logger.info("ASRT structural CMS seed verified.")
-    yield
-    await engine.dispose()
-    logger.info("ASRT Platform API shut down cleanly.")
+    worker = None
+    if current_settings.run_embedded_worker:
+        from app.worker import worker_loop
+
+        worker = asyncio.create_task(worker_loop(), name="asrt-scheduler")
+    try:
+        yield
+    finally:
+        if worker:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+        await engine.dispose()
+        logger.info("ASRT Platform API shut down cleanly.")
 
 
 app = FastAPI(
@@ -88,7 +103,7 @@ app.add_middleware(SecurityHeadersMiddleware)
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    logger.error("Unhandled %s on %s %s", type(exc).__name__, request.method, request.url.path)
     return JSONResponse(
         status_code=500,
         content={"detail": "An internal server error occurred. Please try again later."},
@@ -96,6 +111,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 app.include_router(api_router, prefix="/api/v1")
+app.include_router(studio_router, prefix="/api/v1")
 
 
 @app.get("/")

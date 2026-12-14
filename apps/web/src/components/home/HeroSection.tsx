@@ -16,6 +16,7 @@ import type { BrandSettings, PageSection } from "@/types/platform";
 
 interface HeroSectionProps {
   section: Pick<PageSection, "content_json">;
+  activeMembers?: number;
   brand?: Pick<BrandSettings, "discord_invite_url">;
   preview?: {
     viewport: "desktop" | "tablet" | "mobile";
@@ -42,7 +43,7 @@ const DEFAULT_HERO_PHOTO = "/images/asrt-hero-gt3.jpg";
  * - Displays genuine live Discord community counts (Total Server Members vs Online Now) directly
  *   from the official Discord API — ZERO invented numbers or fake zero counters.
  */
-export function HeroSection({ section, brand, preview }: HeroSectionProps) {
+export function HeroSection({ section, brand, preview, activeMembers }: HeroSectionProps) {
   const isPreview = Boolean(preview);
   const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
   const [discordStats, setDiscordStats] = useState<DiscordCommunityStats | null>(null);
@@ -77,6 +78,12 @@ export function HeroSection({ section, brand, preview }: HeroSectionProps) {
   const c = section.content_json as {
     headline?: string;
     subheadline?: string;
+    race_label?: string;
+    explore_label?: string;
+    division_label?: string;
+    invite_label?: string;
+    member_count?: boolean;
+    destinations?: boolean;
     primary_cta?: { label: string; href: string };
     hero_media_type?: "telemetry" | "image" | "video";
     hero_image_url?: string;
@@ -125,7 +132,7 @@ export function HeroSection({ section, brand, preview }: HeroSectionProps) {
       ? (c.subheadline || "").trim()
       : "Engineered for the grid. Built for the racers.";
 
-  const exploreLabel = c.primary_cta?.label?.trim();
+  const exploreLabel = c.explore_label || c.primary_cta?.label?.trim();
   const discordInviteUrl = brand?.discord_invite_url?.trim() || "";
   const hasDiscordInvite =
     /^https:\/\/(discord\.gg|discord\.com\/invite|discordapp\.com\/invite)\//i.test(
@@ -136,7 +143,7 @@ export function HeroSection({ section, brand, preview }: HeroSectionProps) {
   const raceCtaClass = "group inline-flex items-center gap-3 bg-asrt-accent text-xs font-semibold uppercase tracking-[0.16em] text-white";
   const raceCtaContent = (
     <>
-      <span>Find a race</span>
+      <span>{c.race_label || "Find a race"}</span>
       <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
     </>
   );
@@ -242,11 +249,15 @@ export function HeroSection({ section, brand, preview }: HeroSectionProps) {
               </Link>
             )}
 
-            <ExploreAction
+            {c.destinations !== false && <ExploreAction
               href={isPreview ? undefined : "#explore-asrt"}
               className={`inline-flex items-center border border-white/25 bg-black/40 text-xs font-semibold uppercase tracking-[0.14em] text-white ${isPreview ? "px-3 py-2" : "px-6 py-4 transition-colors hover:border-asrt-gold hover:bg-black/65"}`}
             >
               {exploreLabel && exploreLabel.toLowerCase() !== "find a race" ? exploreLabel : "Explore ASRT"}
+            </ExploreAction>}
+            <ExploreAction href={isPreview ? undefined : "/sim-shepherds"}
+              className="inline-flex items-center gap-2 py-2 text-xs font-semibold uppercase tracking-wider text-asrt-goldLight hover:underline">
+              {c.division_label || "Know more about Sim Shepherds"} <ArrowRight className="h-4 w-4" />
             </ExploreAction>
           </motion.div>
         </div>
@@ -301,12 +312,16 @@ export function HeroSection({ section, brand, preview }: HeroSectionProps) {
           </div>
 
           <div>
-            <p className="font-mono text-[10px] uppercase tracking-[0.22em] text-white/55">
-              Sim Racing Titles
+            <p className="font-mono text-[10px] uppercase tracking-[0.22em] text-asrt-goldLight">
+              {c.member_count === false ? "Sim Racing Titles" : "Active ASRT members"}
             </p>
-            <p className="mt-2 text-xs font-medium tracking-wider text-white/85">
-              ACC · LMU · iRacing · AC
-            </p>
+            {c.member_count === false ? <p className="mt-2 text-xs">ACC · LMU · iRacing · AC</p> :
+              <p className="mt-1.5 flex flex-wrap items-baseline gap-2 text-xs text-white/70">
+                {activeMembers === undefined ? "Unavailable" : <>
+                  <span className="font-display text-3xl font-bold leading-none text-white">{activeMembers}</span>
+                  Verified drivers
+                </>}
+              </p>}
           </div>
 
           <div className="flex items-center lg:justify-end">
@@ -317,7 +332,7 @@ export function HeroSection({ section, brand, preview }: HeroSectionProps) {
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-2 text-xs font-medium uppercase tracking-[0.14em] text-white/80 transition-colors hover:text-asrt-goldLight"
               >
-                <span>Join Official Discord</span>
+                <span>{c.invite_label || "Join ASRT Discord"}</span>
                 <ArrowUpRight className="h-3.5 w-3.5 text-asrt-gold" />
               </a>
             ) : (

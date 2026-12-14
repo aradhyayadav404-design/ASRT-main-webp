@@ -1,6 +1,8 @@
+import os
 from functools import lru_cache
 from typing import List
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEV_JWT_PLACEHOLDER = "CHANGE_ME_LOCAL_DEV_ONLY_REPLACE_IN_PRODUCTION"
@@ -31,6 +33,11 @@ class Settings(BaseSettings):
     db_pool_recycle_seconds: int = 1800
 
     # Redis / Background Task Queue (ARQ)
+    # Single-process test hosts can share their web process with the scheduler.
+    run_embedded_worker: bool = Field(default_factory=lambda: (
+        os.getenv("RENDER") == "true" and os.getenv("WEB_CONCURRENCY", "1") == "1"
+    ))
+    shared_rate_limit_enabled: bool = False
     redis_url: str = "redis://localhost:6379/0"
 
     # Security & Rate Limiting
@@ -51,7 +58,7 @@ class Settings(BaseSettings):
     # Strictly disabled by default; MUST remain false in production (fail-fast enforced)
     enable_local_dev_auth_helpers: bool = False
     # Max age of ARC Discord server membership verification before failing closed
-    discord_membership_verification_ttl_hours: int = 168
+    discord_membership_verification_ttl_hours: int = Field(default=168, ge=1, le=168)
 
     # URLs & Explicit Trusted CORS Origins (no wildcard in production)
     frontend_url: str = "http://127.0.0.1:3000"
@@ -83,7 +90,7 @@ class Settings(BaseSettings):
     ai_portrait_api_key: str = ""
 
     # Media Storage
-    media_storage_backend: str = "local"
+    media_storage_backend: str = Field(default_factory=lambda: "database" if os.getenv("RENDER") == "true" else "local")
     media_local_root: str = "./storage/uploads"
 
     @property

@@ -17,6 +17,7 @@ class DriverSimulatorOut(BaseModel):
     verification_source: Optional[str] = None
     ownership_detected: bool = False
     lifetime_minutes: Optional[int] = None
+    current_playing: Optional[bool] = None
     recent_2w_minutes: Optional[int] = None
     last_played_at: Optional[datetime] = None
     last_synced_at: Optional[datetime] = None

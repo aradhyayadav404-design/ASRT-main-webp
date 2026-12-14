@@ -171,7 +171,7 @@ export function RacingHubClient() {
   );
 }
 
-interface EventDetailPayload {
+export interface EventDetailPayload {
   id: string;
   slug: string;
   title: string;
@@ -261,6 +261,10 @@ export function RacingEventDetailClient({ slug }: { slug: string }) {
     );
   }
 
+  return <RaceView evt={evt} />;
+}
+
+export function RaceView({ evt }: { evt: EventDetailPayload }) {
   const scheduleTimes = [
     { label: "Registration opens", time: evt.registration_opens_at },
     { label: "Registration closes", time: evt.registration_closes_at },

@@ -62,6 +62,7 @@ export interface SitePage {
 }
 
 export interface DriverSimulator {
+  current_playing?: boolean | null;
   simulator: string;
   in_game_name: string | null;
   primary_class: string | null;

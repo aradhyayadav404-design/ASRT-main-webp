@@ -213,3 +213,20 @@ textarea:focus-visible {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Keep long records and native date and file controls inside their studio columns. */
+.studio-workspace :where(input, select, textarea, fieldset, form, label, div) {
+  min-width: 0;
+}
+.studio-workspace :where(input, select, textarea) {
+  max-width: 100%;
+  color-scheme: dark;
+}
+.studio-workspace :where(p, h2, h3, h4, label, a, button) {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 640px) {
+  .studio-workspace :where(button, summary, input:not([type=checkbox]), select) {
+    min-height: 44px;
+  }
+}

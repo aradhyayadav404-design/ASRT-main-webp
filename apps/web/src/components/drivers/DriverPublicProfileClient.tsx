@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -53,23 +53,65 @@ export function DriverPublicProfileClient({ slug }: { slug: string }) {
   const [reportDetails, setReportDetails] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
 
+  const profileRequest = useRef(0);
   const loadProfile = useCallback(async () => {
+    const requestId = ++profileRequest.current;
     try {
       const payload = await driverApi.getPublicDriverProfile(slug);
+      if (requestId !== profileRequest.current) return;
+      if (payload.access_expires_at && !(Date.parse(payload.access_expires_at) > Date.now())) {
+        setData(null);
+        setError("Verify your ASRT Discord membership to view this profile.");
+        setErrorCode("discord_membership_required");
+        return;
+      }
       setData(payload);
       setError(null);
     } catch (err) {
+      if (requestId !== profileRequest.current) return;
+      setData(null);
       const e = err as Error & { code?: string };
       setError(e.message || "Driver profile could not be loaded.");
       setErrorCode(e.code || null);
     } finally {
-      setLoading(false);
+      if (requestId === profileRequest.current) setLoading(false);
     }
   }, [slug]);
 
   useEffect(() => {
-    loadProfile();
+    const clearProfile = () => {
+      profileRequest.current++;
+      setLoading(true);
+      setData(null);
+    };
+    clearProfile();
+    const refresh = () => {
+      if (document.visibilityState === "visible") void loadProfile();
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("pagehide", clearProfile);
+    window.addEventListener("pageshow", refresh);
+    return () => {
+      profileRequest.current++;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("pagehide", clearProfile);
+      window.removeEventListener("pageshow", refresh);
+    };
   }, [loadProfile]);
+
+  useEffect(() => {
+    if (!data?.access_expires_at) return;
+    const timer = window.setTimeout(() => {
+      profileRequest.current++;
+      setData(null);
+      setLoading(true);
+      if (document.visibilityState === "visible") void loadProfile();
+    }, Math.max(0, Date.parse(data.access_expires_at) - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [data?.access_expires_at, loadProfile]);
 
   async function handleSocialError(error: unknown, fallbackMessage: string) {
     if (isSocialAccessDenied(error)) {
@@ -235,7 +277,7 @@ export function DriverPublicProfileClient({ slug }: { slug: string }) {
                   {driver.steam_verified && (
                     <span className="inline-flex items-center gap-1.5 border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 font-mono text-[11px] uppercase text-emerald-300">
                       <BadgeCheck className="h-3.5 w-3.5" />
-                      Steam Ownership Verified
+                      Steam identity verified
                     </span>
                   )}
                   {driver.steam_profile_url && (
@@ -298,6 +340,9 @@ export function DriverPublicProfileClient({ slug }: { slug: string }) {
                 >
                   Edit In Driver Portal
                 </Link>
+              )}
+              {relationship.status === "unavailable" && (
+                <span className="text-sm text-white/65">Friend requests are unavailable for this driver.</span>
               )}
               {relationship.status === "none" && (
                 <button
@@ -450,6 +495,7 @@ export function DriverPublicProfileClient({ slug }: { slug: string }) {
               </p>
               <div className="grid gap-3 sm:grid-cols-3">
                 <select
+                  aria-label="Report category"
                   value={reportCategory}
                   onChange={(e) =>
                     setReportCategory(
@@ -472,6 +518,7 @@ export function DriverPublicProfileClient({ slug }: { slug: string }) {
                   type="text"
                   required
                   minLength={5}
+                  aria-label="What happened?"
                   value={reportDetails}
                   onChange={(e) => setReportDetails(e.target.value)}
                   placeholder="Describe the issue clearly..."
@@ -548,6 +595,8 @@ export function DriverPublicProfileClient({ slug }: { slug: string }) {
                         </div>
                       )}
 
+                      {sim.sync_status === "error" && <p className="mt-2 text-xs text-amber-300">Steam refresh temporarily unavailable.</p>}
+                      {sim.current_playing && <p className="mt-2 text-xs text-emerald-300">Playing at last refresh</p>}
                       <dl className="mt-4 grid grid-cols-2 gap-3 border-t border-white/[0.06] pt-3 text-xs">
                         <div>
                           <dt className="font-mono text-[10px] uppercase text-asrt-muted">
@@ -577,7 +626,7 @@ export function DriverPublicProfileClient({ slug }: { slug: string }) {
                     <div className="mt-4 border-t border-white/[0.06] pt-2.5 font-mono text-[10px] text-asrt-muted">
                       Source: {sim.verification_source || "Driver profile"}
                       {sim.last_synced_at
-                        ? ` · Synced ${new Date(sim.last_synced_at).toLocaleDateString()}`
+                        ? ` · Synced ${new Date(sim.last_synced_at).toLocaleString()}`
                         : ""}
                     </div>
                   </div>
@@ -614,13 +663,13 @@ export function DriverPublicProfileClient({ slug }: { slug: string }) {
                 <div className="flex items-center justify-between">
                   <dt className="text-asrt-muted">Registered ASRT Events</dt>
                   <dd className="font-mono text-white">
-                    {driver.asrt_participation.registered_events_count}
+                    {driver.asrt_participation.hidden ? "Private" : driver.asrt_participation.registered_events_count}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between">
                   <dt className="text-asrt-muted">Verified ASRT Results</dt>
                   <dd className="font-mono text-white">
-                    {driver.asrt_participation.verified_results_count}
+                    {driver.asrt_participation.hidden ? "Private" : driver.asrt_participation.verified_results_count}
                   </dd>
                 </div>
               </dl>

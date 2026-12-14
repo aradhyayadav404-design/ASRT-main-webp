@@ -1,15 +1,26 @@
 from datetime import datetime
 from typing import Any, Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, LargeBinary, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 
+class StudioRevision(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    __tablename__ = "studio_revisions"
+
+    resource: Mapped[str] = mapped_column(String(100), index=True)
+    stage: Mapped[str] = mapped_column(String(16))
+    content: Mapped[dict[str, Any]] = mapped_column(JSON)
+    author_id: Mapped[Optional[str]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
 class MediaAsset(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "media_assets"
 
+    # Optional durable copy for ephemeral web hosts. Never fetch the bytes in media lists.
+    payload: Mapped[Optional[bytes]] = mapped_column(LargeBinary, deferred=True)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(100), nullable=False)

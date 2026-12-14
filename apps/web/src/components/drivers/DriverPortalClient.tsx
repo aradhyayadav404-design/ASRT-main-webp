@@ -38,6 +38,7 @@ import {
   type DriverDashboardPayload,
   type DriverRacingEvent,
 } from "@/lib/driver-api";
+import { DriverDeliveryPreferences } from "./DriverDeliveryPreferences";
 import { DriverSocialPanel } from "@/components/drivers/DriverSocialPanel";
 import { usePlatformSession } from "@/components/layout/OwnerPreviewContext";
 import { AsrtBrandMark } from "@/components/ui/AsrtBrandMark";
@@ -82,6 +83,9 @@ const DISCORD_MEMBERSHIP_LABELS = {
   verification_required: "Verification required",
   verified: "Verified",
   expired: "Verification expired",
+  not_in_server: "Not a member of the ASRT server",
+  revoked: "Membership revoked",
+  unavailable: "Verification temporarily unavailable",
 };
 
 function formatAccountDate(value: string): string {
@@ -98,7 +102,8 @@ export function DriverPortalClient() {
   const requestedTab = searchParams.get("tab");
   const requestedConversation = searchParams.get("conv");
   const steamStatus = searchParams.get("auth_status");
-  const { effectiveAccessState, isSimulatingPreview, refreshSession } = usePlatformSession();
+  const discordResult = searchParams.get("discord_status");
+  const { realSession, effectiveAccessState, isSimulatingPreview, refreshSession } = usePlatformSession();
   const [tab, setTab] = useState<PortalTab>("overview");
   const [loading, setLoading] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
@@ -117,11 +122,6 @@ export function DriverPortalClient() {
   const [instagramUrl, setInstagramUrl] = useState("");
   const [youtubeUrl, setYoutubeUrl] = useState("");
 
-  // Simulator add form
-  const [newSimKey, setNewSimKey] = useState("acc");
-  const [newSimIgn, setNewSimIgn] = useState("");
-  const [newSimClass, setNewSimClass] = useState("GT3");
-
   // Achievement add form
   const [achTitle, setAchTitle] = useState("");
   const [achSim, setAchSim] = useState("ACC");
@@ -136,7 +136,6 @@ export function DriverPortalClient() {
   const [deletePhrase, setDeletePhrase] = useState("");
   const [syncBusy, setSyncBusy] = useState(false);
   const [initialChatConvId, setInitialChatConvId] = useState<string | null>(null);
-  const [discordNotifyEnabled, setDiscordNotifyEnabled] = useState(false);
   const [socialAccessLost, setSocialAccessLost] = useState(false);
   const [socialAccessChecking, setSocialAccessChecking] = useState(false);
   const [elapsedDiscordExpiry, setElapsedDiscordExpiry] = useState<string | null>(null);
@@ -180,7 +179,6 @@ export function DriverPortalClient() {
       setExperienceLevel(payload.profile.experience_level || "");
       setInstagramUrl(payload.profile.social_links_json?.instagram || "");
       setYoutubeUrl(payload.profile.social_links_json?.youtube || "");
-      setDiscordNotifyEnabled(Boolean(payload.discord_notify_enabled));
       setAuthRequired(false);
       return payload;
     } catch (error) {
@@ -222,6 +220,51 @@ export function DriverPortalClient() {
     setSocialAccessChecking(false);
   }
 
+  async function verifyMembership() {
+    setSocialAccessChecking(true);
+    try {
+      const result = await driverApi.verifyOwnDiscordMembership();
+      const [updated] = await Promise.all([loadDashboard(), refreshSession()]);
+      setSocialAccessLost(updated?.social_access !== true);
+      notify(result.status === "verified" && updated?.social_access ? "success" : "error", result.message);
+    } catch (error) {
+      notify("error", error instanceof Error ? error.message : "Discord verification is unavailable.");
+    } finally {
+      setSocialAccessChecking(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!dash) return;
+    let active = true;
+    const recheck = async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const session = await driverApi.getSession();
+        if (!active) return;
+        if (!session.authenticated || session.driver?.id !== dash.profile.id) {
+          setDash(null);
+          setAuthRequired(true);
+          await refreshSession();
+        } else if (dash.social_access !== (session.access_state === "verified_member")) {
+          setSocialAccessLost(session.access_state !== "verified_member");
+          await Promise.all([loadDashboard(), refreshSession()]);
+        }
+      } catch {
+        if (active) setSocialAccessLost(true);
+      }
+    };
+    const interval = window.setInterval(recheck, 30_000);
+    document.addEventListener("visibilitychange", recheck);
+    window.addEventListener("pageshow", recheck);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", recheck);
+      window.removeEventListener("pageshow", recheck);
+    };
+  }, [dash, loadDashboard, refreshSession]);
+
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
     try {
@@ -253,32 +296,6 @@ export function DriverPortalClient() {
       notify("success", "Profile photo updated (original upload preserved).");
     } catch (err) {
       notify("error", err instanceof Error ? err.message : "Upload failed.");
-    }
-  }
-
-  async function handleAddSimulator(e: React.FormEvent) {
-    e.preventDefault();
-    try {
-      await driverApi.upsertSimulator({
-        simulator: newSimKey,
-        in_game_name: newSimIgn || undefined,
-        primary_class: newSimClass || undefined,
-      });
-      setNewSimIgn("");
-      await loadDashboard();
-      notify("success", `Saved ${newSimKey.toUpperCase()} simulator profile (Self-Declared).`);
-    } catch (err) {
-      notify("error", err instanceof Error ? err.message : "Could not save simulator.");
-    }
-  }
-
-  async function handleDeleteSimulator(simKey: string) {
-    try {
-      await driverApi.deleteSimulator(simKey);
-      await loadDashboard();
-      notify("success", `Removed ${simKey.toUpperCase()} simulator profile.`);
-    } catch (err) {
-      notify("error", err instanceof Error ? err.message : "Could not remove simulator.");
     }
   }
 
@@ -432,6 +449,11 @@ export function DriverPortalClient() {
               ? "Sign in with Steam to continue to your selected race."
               : "Sign in with Steam to access your personal ASRT Driver Portal."}
           </p>
+          {steamStatus === "disconnected" && (
+            <p role="status" className="mt-3 text-sm text-asrt-gold">
+              Steam disconnected and playtime cleared. Sign in with the same Steam account to recover this profile.
+            </p>
+          )}
           {steamStatus === "cancelled" && (
             <p role="status" className="mt-3 text-sm text-asrt-muted">Steam sign-in was cancelled.</p>
           )}
@@ -468,6 +490,8 @@ export function DriverPortalClient() {
     discordStatus === "verified" &&
     !socialAccessLost &&
     (!isSimulatingPreview || effectiveAccessState === "verified_member");
+  const invite = realSession?.discord_invite_url;
+  const latestSync = dash.sync_jobs?.find((job) => job.provider === "steam_library");
   const notifications = canUseSocial
     ? dash.notifications
     : dash.notifications.filter((notification) => notification.category !== "social");
@@ -521,7 +545,7 @@ export function DriverPortalClient() {
                 )}
               </div>
               <p className="mt-1 font-mono text-[11px] uppercase tracking-wider text-asrt-muted">
-                Visibility: {p.is_public ? "Public" : "Private"} · Staff Review:{" "}
+                Visibility: {p.is_public ? p.approval_status === "approved" ? "Published" : "Awaiting approval" : "Private"} · Staff Review:{" "}
                 {p.approval_status.replace("_", " ")} · Team:{" "}
                 {p.is_sim_shepherd ? `Sim Shepherds (${p.sim_shepherd_role || "Driver"})` : "Independent"}
               </p>
@@ -543,7 +567,7 @@ export function DriverPortalClient() {
               className="inline-flex items-center gap-2 border border-white/15 px-4 py-2 font-mono text-xs uppercase tracking-wider text-asrt-muted hover:text-white"
             >
               <LogOut className="h-3.5 w-3.5" />
-              <span>Sign Out</span>
+              <span>Sign out on all devices</span>
             </button>
           </div>
         </div>
@@ -580,6 +604,7 @@ export function DriverPortalClient() {
                   <button
                     key={item.key}
                     type="button"
+                    aria-current={active ? "page" : undefined}
                     onClick={() => setTab(item.key)}
                     className={`flex w-full items-center justify-between px-3.5 py-2.5 text-left font-mono text-xs uppercase tracking-wider transition-colors ${
                       active
@@ -852,6 +877,9 @@ export function DriverPortalClient() {
                   </div>
                   <div className="border border-white/10 bg-black/40 p-5">
                     <h3 className="font-display text-2xl font-bold uppercase text-white">Steam</h3>
+                    <p className="mt-2 text-sm text-asrt-muted">
+                      ASRT account created {formatAccountDate(p.created_at)} · {canUseSocial ? "Full member access" : "Personal portal only"}
+                    </p>
                     <dl className="mt-3 grid gap-x-5 gap-y-1 text-sm sm:grid-cols-[max-content_1fr]">
                       <dt className="text-asrt-muted">Account connection</dt>
                       <dd className="text-white">
@@ -907,9 +935,12 @@ export function DriverPortalClient() {
                           type="button"
                           onClick={async () => {
                             try {
-                              const res = await driverApi.unlinkSteam(true);
-                              await loadDashboard();
-                              notify("success", res.message);
+                              if (!window.confirm("Disconnect Steam, sign out on every device, hide your profile and erase Steam playtime? ASRT keeps a sign-in fingerprint so the same Steam account can reconnect.")) return;
+                              await driverApi.unlinkSteam(true);
+                              setDash(null);
+                              setAuthRequired(true);
+                              await refreshSession();
+                              router.replace("/drivers/portal?auth_status=disconnected");
                             } catch (err) {
                               notify(
                                 "error",
@@ -971,6 +1002,14 @@ export function DriverPortalClient() {
                         </>
                       )}
                     </dl>
+                    {discordResult && discordResult !== "linked" && (
+                      <p role="alert" className="mt-3 text-sm text-amber-300">
+                        {discordResult === "already_linked_elsewhere" ? "This Discord account is linked to a different ASRT driver."
+                          : discordResult === "unlink_first" ? "Unlink your current Discord account before linking a different one."
+                          : discordResult === "cancelled" ? "Discord linking was cancelled."
+                          : "Discord linking could not be verified. Please try again."}
+                      </p>
+                    )}
                     {!discord.oauth_configured && (
                       <p className="mt-3 text-sm text-asrt-muted">Discord linking has yet to be configured by ASRT.</p>
                     )}
@@ -988,13 +1027,17 @@ export function DriverPortalClient() {
                           {discord.connected ? "Relink Discord" : "Link Discord"}
                         </a>
                       )}
-                      {discord.connected && discordStatus !== "verified" && discord.membership_check_configured && (
-                        <Link
-                          href="/drivers#membership-access"
-                          className="border border-white/20 px-3 py-1.5 font-mono text-xs uppercase text-white hover:border-asrt-accent"
-                        >
-                          Verify ASRT membership
-                        </Link>
+                      {discordStatus !== "verified" && invite && /^https:\/\/(discord\.gg|discord(?:app)?\.com\/invite)\/[a-z0-9-]+$/i.test(invite) && (
+                        <a href={invite} target="_blank" rel="noopener noreferrer"
+                          className="border border-indigo-400/50 px-3 py-2 text-xs text-white hover:bg-indigo-500/20">
+                          Join ASRT Discord
+                        </a>
+                      )}
+                      {discord.connected && discord.membership_check_configured && (
+                        <button type="button" disabled={socialAccessChecking} onClick={verifyMembership}
+                          className="border border-white/20 px-3 py-2 text-xs text-white hover:border-asrt-accent disabled:opacity-60">
+                          {socialAccessChecking ? "Checking…" : discordStatus === "verified" ? "Renew verification" : "Verify ASRT membership"}
+                        </button>
                       )}
                       {(discord.connected || discord.discord_username) && (
                         <button
@@ -1034,7 +1077,7 @@ export function DriverPortalClient() {
                     </div>
                     <button
                       type="button"
-                      disabled={syncBusy}
+                      disabled={syncBusy || !steamVerified || !steam.steam_web_api_configured}
                       onClick={async () => {
                         setSyncBusy(true);
                         try {
@@ -1061,6 +1104,11 @@ export function DriverPortalClient() {
                     </button>
                   </div>
 
+                  <p className="text-sm text-asrt-muted">
+                    {steamLibraryStatus}
+                    {latestSync && <> Last checked {formatAccountDate(latestSync.created_at)}.</>}
+                  </p>
+
                   {/* Honest iRacing & No Hesi Controls */}
                   <div className="grid gap-4 sm:grid-cols-2">
                     <div className="border border-white/10 bg-black/40 p-4 text-xs">
@@ -1069,7 +1117,7 @@ export function DriverPortalClient() {
                       </p>
                       <p className="mt-1.5 leading-relaxed text-asrt-muted">
                         {dash.iracing_status?.message ||
-                          "Official iRacing OAuth2 registration is currently paused by iRacing. Self-declared iRacing entries stay clearly labelled."}
+                          "Direct iRacing verification is unavailable."}
                       </p>
                     </div>
                     <div className="border border-white/10 bg-black/40 p-4 text-xs">
@@ -1085,6 +1133,7 @@ export function DriverPortalClient() {
                         </div>
                         {(() => {
                           const acSim = dash.simulators.find((s) => s.simulator === "ac");
+                          if (!acSim) return <span className="text-asrt-muted">Requires verified AC</span>;
                           const isNoHesi = Boolean(
                             acSim?.activity_tags_json?.includes("no_hesi")
                           );
@@ -1122,90 +1171,35 @@ export function DriverPortalClient() {
                     </div>
                   </div>
 
-                  <form onSubmit={handleAddSimulator} className="grid gap-3 border border-white/10 bg-black/40 p-4 sm:grid-cols-12">
-                    <select
-                      value={newSimKey}
-                      onChange={(e) => setNewSimKey(e.target.value)}
-                      className="border border-white/15 bg-black/70 px-3 py-2 text-xs text-white sm:col-span-3"
-                    >
-                      <option value="acc">ACC</option>
-                      <option value="ac">Assetto Corsa (AC)</option>
-                      <option value="lmu">Le Mans Ultimate</option>
-                      <option value="iracing">iRacing</option>
-                      <option value="ams2">Automobilista 2</option>
-                      <option value="rfactor2">rFactor 2</option>
-                    </select>
-                    <input
-                      type="text"
-                      value={newSimIgn}
-                      onChange={(e) => setNewSimIgn(e.target.value)}
-                      placeholder="In-game Driver Name"
-                      className="border border-white/15 bg-black/50 px-3 py-2 text-xs text-white sm:col-span-4"
-                    />
-                    <input
-                      type="text"
-                      value={newSimClass}
-                      onChange={(e) => setNewSimClass(e.target.value)}
-                      placeholder="Class (GT3)"
-                      className="border border-white/15 bg-black/50 px-3 py-2 text-xs text-white sm:col-span-3"
-                    />
-                    <button
-                      type="submit"
-                      className="inline-flex items-center justify-center gap-1 bg-asrt-accent px-3 py-2 font-mono text-xs font-semibold uppercase text-white sm:col-span-2"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Save</span>
-                    </button>
-                  </form>
-
                   {dash.simulators.length > 0 ? (
                     <div className="grid gap-3 sm:grid-cols-2">
-                      {dash.simulators.map((sim) => (
-                        <div
-                          key={sim.simulator}
-                          className="flex items-start justify-between border border-white/10 bg-black/40 p-4"
-                        >
-                          <div>
-                            <p className="font-display text-2xl font-bold uppercase text-white">
-                              {sim.simulator.toUpperCase()}
+                      {dash.simulators.map((sim) => {
+                        const unavailable = sim.sync_status === "error" || sim.sync_status === "not_configured";
+                        const hours = (minutes?: number | null) => minutes == null ? "Unavailable" : (minutes / 60).toFixed(1) + " hr";
+                        return (
+                          <article key={sim.simulator} className="border border-white/10 bg-black/40 p-4">
+                            <h3 className="font-display text-2xl font-bold uppercase text-white">{sim.simulator}</h3>
+                            <p className="mt-1 text-xs text-asrt-gold">
+                              {sim.verification_source || "ASRT"} · {unavailable ? "Last verified" : "Verified"}
+                              {sim.last_synced_at && <> {formatAccountDate(sim.last_synced_at)}</>}
                             </p>
-                            <p className="text-xs text-asrt-muted">
-                              {sim.in_game_name || "No in-game name"} · {sim.primary_class || "Any class"}
-                            </p>
-                            <p className="mt-1 font-mono text-[11px] text-white">
-                              Playtime:{" "}
-                              {sim.lifetime_minutes !== null && sim.lifetime_minutes !== undefined
-                                ? `${(sim.lifetime_minutes / 60).toFixed(1)} hrs`
-                                : sim.sync_status === "private_or_unavailable"
-                                ? "Private / Unavailable on Steam"
-                                : "Not synced"}
-                            </p>
-                            <div className="mt-1.5 flex flex-wrap gap-1.5">
-                              <span className="inline-block border border-white/15 px-2 py-0.5 font-mono text-[10px] uppercase text-asrt-accent">
-                                {sim.verification_status.replace("_", " ")}
-                              </span>
-                              {sim.simulator === "ac" &&
-                                sim.activity_tags_json?.includes("no_hesi") && (
-                                  <span className="inline-block border border-asrt-accent/40 bg-asrt-accent/15 px-2 py-0.5 font-mono text-[10px] uppercase text-white">
-                                    No Hesi
-                                  </span>
-                                )}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSimulator(sim.simulator)}
-                            aria-label={`Remove ${sim.simulator}`}
-                            className="text-asrt-muted hover:text-red-400"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        </div>
-                      ))}
+                            {unavailable && <p className="mt-2 text-xs text-amber-300">Latest check unavailable. Showing saved data.</p>}
+                            <dl className="mt-3 grid grid-cols-2 gap-1 text-sm">
+                              <dt className="text-asrt-muted">Total playtime</dt><dd>{hours(sim.lifetime_minutes)}</dd>
+                              <dt className="text-asrt-muted">Last two weeks</dt><dd>{hours(sim.recent_2w_minutes)}</dd>
+                              {sim.last_played_at && <><dt className="text-asrt-muted">Last played</dt><dd>{formatAccountDate(sim.last_played_at)}</dd></>}
+                            </dl>
+                            {sim.current_playing && <p className="mt-2 text-xs text-emerald-300">Playing at last refresh</p>}
+                            {sim.simulator === "ac" && sim.activity_tags_json?.includes("no_hesi") && (
+                              <p className="mt-2 text-xs text-asrt-muted">No Hesi · Member provided</p>
+                            )}
+                          </article>
+                        );
+                      })}
                     </div>
                   ) : (
-                    <p className="border border-dashed border-white/15 p-6 text-center text-xs text-asrt-muted">
-                      No simulators added yet. Click Sync Steam Library or add a simulator above.
+                    <p className="border border-dashed border-white/15 p-6 text-center text-sm text-asrt-muted">
+                      {latestSync?.status === "synced" ? "No supported games found in your last Steam library check." : "No verified games available yet."}
                     </p>
                   )}
 
@@ -1240,10 +1234,8 @@ export function DriverPortalClient() {
                   <DriverSocialPanel
                     mode={tab}
                     initialConversationId={initialChatConvId}
-                    discordNotifyEnabled={discordNotifyEnabled}
                     onNotify={notify}
                     onAccessLost={handleSocialAccessLost}
-                    onDiscordNotifyChange={setDiscordNotifyEnabled}
                     onOpenChatTab={(convId) => {
                       setInitialChatConvId(convId);
                       setTab("chat");
@@ -1595,6 +1587,7 @@ export function DriverPortalClient() {
               {/* 9. NOTIFICATIONS */}
               {tab === "notifications" && (
                 <div className="space-y-5">
+                  <DriverDeliveryPreferences />
                   <div className="flex items-center justify-between">
                     <h2 className="font-display text-3xl font-bold uppercase text-white">
                       Notifications
@@ -1628,7 +1621,11 @@ export function DriverPortalClient() {
                               {n.category} {!n.is_read ? "· UNREAD" : ""}
                             </p>
                             <p className="mt-1 font-semibold text-white">{n.title}</p>
-                            <p className="mt-1 text-xs text-asrt-muted">{n.message}</p>
+                            <p className="mt-1 whitespace-pre-line break-words text-sm text-asrt-muted">{n.message}</p>
+                            <time className="mt-1 block text-xs text-asrt-muted" dateTime={n.created_at}>{formatAccountDate(n.created_at)}</time>
+                            {n.link_href && /^\/(?![\/\\])/.test(n.link_href) && (
+                              <Link href={n.link_href} className="mt-2 inline-block text-sm text-asrt-gold hover:underline">View details</Link>
+                            )}
                           </div>
                           {!n.is_read && (
                             <button
@@ -1657,6 +1654,10 @@ export function DriverPortalClient() {
                   <h2 className="font-display text-3xl font-bold uppercase text-white">
                     Privacy &amp; Profile Visibility
                   </h2>
+                  <p className="text-sm text-asrt-muted">
+                    Approved public profiles can appear on the homepage and event entry lists.
+                    Withdrawing profile consent also turns off Steam and Discord sharing.
+                  </p>
                   {[
                     {
                       field: "profile_display_consent",
@@ -1675,8 +1676,18 @@ export function DriverPortalClient() {
                     },
                     {
                       field: "show_real_name_publicly",
-                      label: "Display Real Name Publicly (off by default)",
+                      label: "Show my real name to verified ASRT members",
                       checked: p.show_real_name_publicly,
+                    },
+                    {
+                      field: "share_discord_with_members",
+                      label: "Share my Discord handle and profile link with verified ASRT members",
+                      checked: p.share_discord_with_members,
+                    },
+                    {
+                      field: "share_steam_with_members",
+                      label: "Share my Steam profile link with verified ASRT members",
+                      checked: p.share_steam_with_members,
                     },
                     {
                       field: "stats_display_consent",
@@ -1685,7 +1696,7 @@ export function DriverPortalClient() {
                     },
                     {
                       field: "show_stats_publicly",
-                      label: "Display Verified Statistics Publicly",
+                      label: "Share simulator statistics with verified members and show my name in public race results",
                       checked: p.show_stats_publicly,
                     },
                   ].map((item) => (
@@ -1697,6 +1708,10 @@ export function DriverPortalClient() {
                       <input
                         type="checkbox"
                         checked={item.checked}
+                        disabled={
+                          (!p.profile_display_consent && ["is_public", "share_discord_with_members", "share_steam_with_members"].includes(item.field)) ||
+                          (!p.stats_display_consent && item.field === "show_stats_publicly")
+                        }
                         onChange={(e) => handlePrivacyToggle(item.field, e.target.checked)}
                         className="h-4 w-4 accent-[#E10600]"
                       />
@@ -1735,7 +1750,7 @@ export function DriverPortalClient() {
                     className="inline-flex items-center gap-2 border border-white/20 px-5 py-3 font-mono text-xs uppercase text-white hover:border-asrt-accent"
                   >
                     <LogOut className="h-4 w-4 text-asrt-accent" />
-                    <span>Sign Out of Current Session</span>
+                    <span>Sign out on all devices</span>
                   </button>
                 </div>
               )}

@@ -4,11 +4,14 @@ import { type FormEvent, useCallback, useEffect, useRef, useState } from "react"
 
 import {
   adminApi,
+  adminRequest,
   type AdminRacingEvent,
   type AdminRacingEventEntry,
   type AdminRacingEventInput,
   type AdminRacingEventStatus,
 } from "@/lib/admin-api";
+import { DraftPreview, RevisionTools } from "./EditorialTools";
+import { RaceView } from "@/components/public/RacingHubClient";
 import { RACING_EVENT_ELIGIBILITY_LABELS, type RacingEventEligibility } from "@/types/platform";
 
 type Notify = (type: "ok" | "err", text: string) => void;
@@ -88,7 +91,8 @@ function toLocalInput(value: string | null): string {
 }
 
 function toUtc(value: string): string | null {
-  return value ? new Date(value).toISOString() : null;
+  if (!value || Number.isNaN(Date.parse(value))) return null;
+  return new Date(value).toISOString();
 }
 
 type RosterState =
@@ -155,7 +159,7 @@ function EventRoster({ event, onNotify }: { event: AdminRacingEvent; onNotify: N
 
   async function remindDrivers() {
     if (actionInProgress || reminderCount !== null) return;
-    if (!window.confirm(`Send a Driver Portal reminder to registered and confirmed drivers for ${event.title}?`)) return;
+    if (!window.confirm(`Remind registered and confirmed drivers for ${event.title}? This includes email and Discord for those who opted in.`)) return;
     setActionInProgress(true);
     try {
       const { notified_count } = await adminApi.remindRacingEventDrivers(event.id);
@@ -197,9 +201,12 @@ function EventRoster({ event, onNotify }: { event: AdminRacingEvent; onNotify: N
             onClick={() => void remindDrivers()}
             className={SECONDARY_BUTTON_CLASS}
           >
-            {reminderCount === null ? "Send portal reminder" : reminderCount > 0 ? "Reminder sent" : "No new recipients"}
+            {reminderCount === null ? "Send race reminder" : reminderCount > 0 ? "Reminder sent" : "No new recipients"}
           </button>
-          <p className="text-xs text-asrt-muted">Reminders go to registered or confirmed drivers in the Driver Portal.</p>
+          <p className="text-xs text-asrt-muted">
+            Seated drivers receive one portal reminder per race. The scheduler sends it during the final hour
+            if you haven’t already. Email and Discord go to opted-in drivers only.
+          </p>
         </div>
       )}
       {roster.status === "loading" && (
@@ -234,6 +241,34 @@ function EventRoster({ event, onNotify }: { event: AdminRacingEvent; onNotify: N
                           <time dateTime={entry.created_at} className="text-xs text-asrt-muted">
                             {new Date(entry.created_at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
                           </time>
+                          {status === "completed" && ["registered","confirmed"].includes(entryStatus) && (
+                            <details className="mt-2">
+                              <summary className="cursor-pointer text-asrt-goldLight">Publish result</summary>
+                              <form className="mt-2 grid gap-2" onSubmit={async e => {
+                                e.preventDefault();
+                                const data = new FormData(e.currentTarget);
+                                if (!window.confirm("Publish this verified result for " + entry.racing_name + "?")) return;
+                                setActionInProgress(true);
+                                try {
+                                  await adminRequest("/admin/racing/events/" + event.id + "/results", {
+                                    method:"POST", body:JSON.stringify({entry_id:entry.id, position:Number(data.get("position")),
+                                      laps_completed:Number(data.get("laps")), points_awarded:Number(data.get("points")), status_flag:data.get("flag")}),
+                                  });
+                                  onNotify("ok", "Verified result published for " + entry.racing_name + ".");
+                                  refreshRoster();
+                                } catch (err) { onNotify("err", err instanceof Error ? err.message : "Could not publish result."); }
+                                finally { setActionInProgress(false); }
+                              }}>
+                                <label>Position<input className={INPUT_CLASS} type="number" name="position" min="1" max="500" required /></label>
+                                <label>Laps completed<input className={INPUT_CLASS} type="number" name="laps" min="0" required /></label>
+                                <label>Points<input className={INPUT_CLASS} type="number" name="points" min="0" required /></label>
+                                <label>Classification<select name="flag" className={INPUT_CLASS}>
+                                  {["finished","dnf","dns","dsq"].map(flag => <option value={flag} key={flag}>{flag.toUpperCase()}</option>)}
+                                </select></label>
+                                <button type="submit" disabled={actionInProgress} className={SECONDARY_BUTTON_CLASS}>Publish verified result</button>
+                              </form>
+                            </details>
+                          )}
                           {upcoming && (entryStatus === "registered" || entryStatus === "waitlist") && (
                             <button
                               type="button"
@@ -259,7 +294,7 @@ function EventRoster({ event, onNotify }: { event: AdminRacingEvent; onNotify: N
   );
 }
 
-export function RacingEventsManager({ onNotify }: { onNotify: Notify }) {
+export function RacingEventsManager({ owner, onNotify }: { owner: boolean; onNotify: Notify }) {
   const [events, setEvents] = useState<AdminRacingEvent[]>([]);
   const [form, setForm] = useState(EMPTY_EVENT);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -317,22 +352,22 @@ export function RacingEventsManager({ onNotify }: { onNotify: Notify }) {
     setForm(EMPTY_EVENT);
   }
 
+  function draftInput(): AdminRacingEventInput {
+    return {
+      ...form, title: form.title.trim(), track_name: form.track_name.trim(),
+      championship_name: form.championship_name.trim() || null, car_class: form.car_class.trim(),
+      max_entries: form.max_entries ? Number(form.max_entries) : null,
+      registration_opens_at: toUtc(form.registration_opens_at),
+      registration_closes_at: toUtc(form.registration_closes_at),
+      starts_at: toUtc(form.starts_at), ends_at: toUtc(form.ends_at),
+    };
+  }
+
   async function saveEvent(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSaving(true);
     try {
-      const input: AdminRacingEventInput = {
-        ...form,
-        title: form.title.trim(),
-        track_name: form.track_name.trim(),
-        championship_name: form.championship_name.trim() || null,
-        car_class: form.car_class.trim(),
-        max_entries: form.max_entries ? Number(form.max_entries) : null,
-        registration_opens_at: toUtc(form.registration_opens_at),
-        registration_closes_at: toUtc(form.registration_closes_at),
-        starts_at: toUtc(form.starts_at),
-        ends_at: toUtc(form.ends_at),
-      };
+      const input = draftInput();
       if (scheduled) {
         const opens = Date.parse(input.registration_opens_at ?? "");
         const closes = Date.parse(input.registration_closes_at ?? "");
@@ -343,6 +378,7 @@ export function RacingEventsManager({ onNotify }: { onNotify: Notify }) {
           return;
         }
       }
+      if (input.status !== "draft" && !window.confirm("Apply " + STATUS_LABELS[input.status] + " to " + input.title + "?")) return;
       if (editingId) {
         await adminApi.updateRacingEvent(editingId, input);
       } else {
@@ -499,6 +535,16 @@ export function RacingEventsManager({ onNotify }: { onNotify: Notify }) {
                 />
               </label>
             ))}
+          </div>
+          <div className="min-w-0 space-y-3 sm:col-span-2 lg:col-span-3">
+            <DraftPreview>
+              <RaceView evt={{ ...draftInput(), id:editingId || "draft", slug:"preview", entries:[], results:[] }} />
+            </DraftPreview>
+            {owner && <RevisionTools resource={"racing-" + (editingId || "new")} content={draftInput()} onNotify={onNotify}
+              restore={draft => {
+                editEvent({ ...draft, id:editingId || "", slug:"", effective_status:draft.status, entries_count:0, results_count:0 });
+                setEditingId(editingId);
+              }} />}
           </div>
           <div className="flex gap-2 sm:col-span-2 lg:col-span-3">
             <button

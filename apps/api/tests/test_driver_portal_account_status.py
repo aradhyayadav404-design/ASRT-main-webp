@@ -3,13 +3,13 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.api.v1 import driver_portal
+from app.api.v1 import auth, driver_portal
 from app.core import access_policy
 from app.core.config import get_settings
 from app.core.database import AsyncSessionLocal
 from app.core.security import create_access_token
 from app.main import app
-from app.models.drivers import DriverProfile
+from app.models.drivers import DriverProfile, DriverSimulatorProfile
 from app.models.users import User
 
 
@@ -151,6 +151,8 @@ async def test_dashboard_discord_verification_expires_at_the_shared_access_cutof
     assert datetime.fromisoformat(discord["verified_at"]) == VERIFIED_AT
     assert datetime.fromisoformat(discord["verification_expires_at"]) == expires_at
     assert before_expiry["social_access"] is True
+    session = (await client.get("/api/v1/auth/me")).json()
+    assert datetime.fromisoformat(session["membership_expires_at"]) == expires_at
     assert (await client.get("/api/v1/social/friends")).status_code == 200
 
     await update_account(driver_id, steam_verified_at=None)
@@ -172,3 +174,66 @@ async def test_dashboard_discord_verification_expires_at_the_shared_access_cutof
     assert session["access_state"] == "steam_only"
     assert session["driver"]["discord_server_member_verified"] is False
     assert (await client.get("/api/v1/social/friends")).status_code == 403
+
+
+@pytest.mark.parametrize(("role", "grants", "preview"), [
+    ("owner", [], True),
+    ("admin", ["drivers:moderate"], True),
+    ("steward", ["drivers:moderate"], True),
+    ("admin", ["racing:manage"], False),
+    ("steward", [], False),
+    ("driver", ["drivers:moderate"], False),
+])
+async def test_directory_moderation_is_independent_of_membership(portal_account, role, grants, preview):
+    client, driver_id = portal_account
+    async with AsyncSessionLocal() as db:
+        driver = await db.get(DriverProfile, driver_id)
+        user = await db.get(User, driver.user_id)
+        user.role = role
+        user.permissions_json = grants
+        await db.commit()
+        client.headers["Authorization"] = "Bearer " + create_access_token(subject=user.id, role=role)
+    session = (await client.get("/api/v1/auth/me")).json()
+    assert session["access_state"] == "steam_only"
+    assert session["can_preview_directory"] is preview
+    assert (await client.get("/api/v1/public/drivers/directories")).status_code == (200 if preview else 403)
+    assert (await client.get("/api/v1/public/drivers")).status_code == (200 if preview else 403)
+    assert (await client.get("/api/v1/social/friends")).status_code == 403
+    assert (await dashboard(client))["social_access"] is False
+
+
+async def test_steam_unlink_revokes_old_session_and_same_account_can_restore(portal_account):
+    client, driver_id = portal_account
+    steam_id = "76561198010099089"
+    await update_account(driver_id, steam_id_64=steam_id, steam_verified_at=VERIFIED_AT, is_public=True,
+                         steam_profile_url="https://steamcommunity.com/profiles/" + steam_id,
+                         share_steam_with_members=True)
+    async with AsyncSessionLocal() as db:
+        sim = DriverSimulatorProfile(driver_id=driver_id, simulator="acc", ownership_detected=True,
+                                    lifetime_minutes=87, verification_status="provider_verified",
+                                    verification_source="Steam Web API")
+        db.add(sim)
+        await db.commit()
+        sim_id = sim.id
+    response = await client.post("/api/v1/driver/providers/steam/unlink", json={})
+    assert response.status_code == 200
+    assert (await client.get("/api/v1/driver/dashboard")).status_code == 401
+    async with AsyncSessionLocal() as db:
+        driver = await db.get(DriverProfile, driver_id)
+        sim = await db.get(DriverSimulatorProfile, sim_id)
+        assert not driver.steam_id_64 and not driver.steam_verified_at and not driver.steam_profile_url
+        assert not driver.is_public and not driver.share_steam_with_members
+        assert driver.steam_reconnect_hash and driver.steam_reconnect_hash != steam_id
+        assert not sim.ownership_detected and sim.lifetime_minutes is None
+        assert sim.verification_status == "unavailable"
+        user, restored, created = await auth._find_or_create_steam_driver(
+            db, steam_id_64=steam_id, profile_url="", display_name="", avatar_url="", country_code="",
+            import_source="steam_openid",
+        )
+        assert not created and restored.id == driver_id
+        assert restored.steam_reconnect_hash is None
+        assert not restored.is_public and not restored.share_steam_with_members
+        new_token = create_access_token(subject=user.id, role=user.role, session_version=user.session_version)
+    assert (await client.get("/api/v1/driver/dashboard")).status_code == 401
+    client.headers["Authorization"] = f"Bearer {new_token}"
+    assert (await dashboard(client))["connected_accounts"]["steam"]["verified_ownership"]

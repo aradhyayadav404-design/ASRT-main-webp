@@ -11,6 +11,7 @@ Security & Honesty Guarantees:
 """
 
 from dataclasses import dataclass
+import hashlib
 import logging
 import re
 from typing import Mapping
@@ -34,6 +35,11 @@ class SteamAuthError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def steam_reconnect_hash(steam_id_64: str) -> str:
+    """Stable lookup only. Authentication still requires a fresh verified Steam assertion."""
+    return hashlib.sha256(f"asrt:steam:reconnect:v1:{steam_id_64}".encode("ascii")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -101,7 +107,7 @@ async def verify_steam_openid_callback(
                 f"Steam OpenID verification returned HTTP {response.status_code}.",
             )
         body = response.text
-        if "is_valid:true" not in body:
+        if "is_valid:true" not in body.splitlines():
             raise SteamAuthError(
                 "invalid_signature",
                 "Steam OpenID cryptographic signature validation failed.",
@@ -153,7 +159,8 @@ async def fetch_steam_public_profile(
     try:
         res = await client.get(
             STEAM_PLAYER_SUMMARIES_ENDPOINT,
-            params={"key": api_key, "steamids": steam_id_64},
+            params={"steamids": steam_id_64},
+            headers={"x-webapi-key": api_key},
         )
         if res.status_code != 200:
             raise httpx.HTTPError(f"HTTP {res.status_code}")
@@ -169,6 +176,8 @@ async def fetch_steam_public_profile(
                 notes="SteamID64 verified; Steam Web API returned no public player summary.",
             )
         player = players[0]
+        if str(player.get("steamid", steam_id_64)) != steam_id_64:
+            raise ValueError("Unexpected Steam player ID")
         return SteamPublicProfile(
             steam_id_64=steam_id_64,
             profile_url=player.get("profileurl") or canonical_url,

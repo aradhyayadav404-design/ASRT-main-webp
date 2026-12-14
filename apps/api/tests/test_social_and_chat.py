@@ -6,7 +6,7 @@ from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from starlette.types import Message
 
 from app.api.v1 import driver_portal, social
@@ -18,6 +18,20 @@ from app.main import app
 from app.models.drivers import DriverProfile
 from app.models.social import DirectMessage
 from app.models.users import AdminAuditLog, User
+
+
+@pytest.fixture(autouse=True)
+async def cleanup_social_accounts():
+    # The test database is session-scoped. Keep social accounts out of later public counts and roster syncs.
+    async with AsyncSessionLocal() as db:
+        previous = set(await db.scalars(select(User.id)))
+    yield
+    async with AsyncSessionLocal() as db:
+        created = set(await db.scalars(select(User.id))) - previous
+        if created:
+            await db.execute(delete(DriverProfile).where(DriverProfile.user_id.in_(created)))
+            await db.execute(delete(User).where(User.id.in_(created)))
+            await db.commit()
 
 
 async def _make_driver(
@@ -60,7 +74,7 @@ async def _make_owner_token() -> str:
 
 
 @asynccontextmanager
-async def _chat_socket(token: str | None = None, *, origin: str = "http://127.0.0.1:3000"):
+async def _chat_socket(token: str | None = None, *, origin: str = "http://127.0.0.1:3000", query: bytes = b""):
     """Open the ASGI WebSocket on the same event loop as the SQLite fixtures."""
     incoming: asyncio.Queue[Message] = asyncio.Queue()
     outgoing: asyncio.Queue[Message] = asyncio.Queue()
@@ -75,7 +89,7 @@ async def _chat_socket(token: str | None = None, *, origin: str = "http://127.0.
         "path": "/api/v1/social/ws",
         "raw_path": b"/api/v1/social/ws",
         "root_path": "",
-        "query_string": b"",
+        "query_string": query,
         "headers": headers,
         "client": ("127.0.0.1", 50501),
         "server": ("127.0.0.1", 8000),
@@ -131,6 +145,55 @@ async def test_social_access_requires_verified_discord_membership():
         close = await next_event()
         assert close["type"] == "websocket.close"
         assert close["code"] == 4403
+
+    async with _chat_socket(query=f"token={verified_token}".encode()) as next_event:
+        assert (await next_event())["code"] == 4401
+
+
+@pytest.mark.asyncio
+async def test_logout_revokes_other_sessions_and_closes_chat(monkeypatch):
+    monkeypatch.setattr(social, "SOCIAL_ACCESS_RECHECK_SECONDS", 0.01)
+    user_id, _, token = await _make_driver("Logout check", "social-logout")
+    other = create_access_token(subject=user_id, role="driver", expires_delta=timedelta(minutes=2))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        client.cookies.set(SESSION_COOKIE_NAME, token)
+        async with _chat_socket(other) as next_event:
+            assert (await next_event())["type"] == "websocket.accept"
+            assert json.loads((await next_event())["text"])["type"] == "connected"
+            res = await client.post("/api/v1/auth/logout")
+            assert res.status_code == 200
+            assert (await next_event())["code"] == 4401
+        for stale in (token, other):
+            result = await client.get("/api/v1/driver/dashboard", headers={"Authorization": f"Bearer {stale}"})
+            assert result.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_profile_consent_withdrawal_hides_social_details():
+    _, recipient, token = await _make_driver("Consent recipient", "consent-recipient")
+    _, _, sender_token = await _make_driver("Consent sender", "consent-sender")
+    _, unverified, _ = await _make_driver("Unverified recipient", "consent-unverified", verified=False)
+    headers = {"Authorization": f"Bearer {sender_token}"}
+    recipient_headers = {"Authorization": f"Bearer {token}"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        rejected = await client.post(f"/api/v1/social/friends/request/{unverified}", headers=headers)
+        assert rejected.status_code == 404
+        allowed = await client.post(f"/api/v1/social/friends/request/{recipient}", headers=headers)
+        assert allowed.status_code == 201
+        prefs = await client.patch("/api/v1/driver/privacy", headers=recipient_headers,
+                                   json={"share_discord_with_members": True, "share_steam_with_members": True})
+        assert prefs.status_code == 200
+        hidden = await client.patch("/api/v1/driver/privacy", headers=recipient_headers,
+                                    json={"profile_display_consent": False})
+        assert hidden.status_code == 200
+        assert not hidden.json()["is_public"]
+        assert not hidden.json()["share_discord_with_members"]
+        assert not hidden.json()["share_steam_with_members"]
+        assert (await client.get("/api/v1/public/drivers/consent-recipient", headers=headers)).status_code == 404
+        outgoing = (await client.get("/api/v1/social/friends", headers=headers)).json()["outgoing"]
+        assert outgoing[0]["driver"]["racing_name"] == "Private driver"
+        assert not outgoing[0]["driver"]["slug"]
+        assert not outgoing[0]["driver"]["discord_username"]
 
 
 @pytest.mark.asyncio
@@ -216,6 +279,9 @@ async def test_membership_loss_ends_access_to_existing_chat(monkeypatch, members
         assert portal.status_code == 200
         assert portal.json()["social_access"] is False
         assert "social" not in {notification["category"] for notification in portal.json()["notifications"]}
+        exported = await client.get("/api/v1/driver/export", headers=recipient_headers)
+        assert exported.status_code == 200
+        assert "social" not in {notification["category"] for notification in exported.json()["notifications"]}
 
         async with _chat_socket(recipient_token) as next_event:
             close = await next_event()

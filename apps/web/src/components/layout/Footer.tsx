@@ -55,7 +55,7 @@ export function Footer({ brand }: FooterProps) {
               />
             </Link>
             <p className="mt-4 max-w-xs text-xs leading-relaxed text-white/55">
-              Engineered for the grid. Built for the racers.
+              {brand.tagline || "Engineered for the grid. Built for the racers."}
             </p>
             {approvedPublicEmail && (
               <p className="mt-3 inline-flex items-center gap-2 font-mono text-xs text-white/75">
@@ -172,7 +172,7 @@ export function Footer({ brand }: FooterProps) {
                         <ArrowUpRight className="h-3 w-3 opacity-60" />
                       </a>
                     ) : (
-                      <span className="inline-flex items-center gap-2 text-white/40">
+                      <span className="inline-flex items-center gap-2 text-white/60">
                         <SocialGlyph platform={social.platform} />
                         <span>{social.label}</span>
                       </span>
@@ -186,18 +186,15 @@ export function Footer({ brand }: FooterProps) {
 
         {/* Compact Governance Bar */}
         <div className="mt-10 flex flex-col items-start justify-between gap-3 border-t border-white/[0.06] pt-6 text-[11px] sm:flex-row sm:items-center">
-          <p className="font-mono uppercase tracking-wider text-white/40">
+          <p className="font-mono uppercase tracking-wider text-white/60">
             &copy; {year} {brand.copyright_text || "ASRT."}
           </p>
-          <div className="flex flex-wrap items-center gap-5 font-mono uppercase tracking-wider text-white/45">
+          <div className="flex flex-wrap items-center gap-5 font-mono uppercase tracking-wider text-white/60">
             <Link href="/privacy" className="hover:text-white">
               Privacy
             </Link>
             <Link href="/terms" className="hover:text-white">
               Terms
-            </Link>
-            <Link href="/admin" className="text-asrt-gold/80 hover:text-asrt-goldLight">
-              Admin Center
             </Link>
           </div>
         </div>

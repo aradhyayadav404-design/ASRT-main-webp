@@ -11,13 +11,14 @@ Security & Integrity Invariants:
 - Manual simulator review sets verification_status="admin_verified" (NEVER "provider_verified").
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -34,6 +35,7 @@ from app.models.marketplace import (
     AffiliateClickEvent,
     AffiliateCommissionReport,
     CanonicalProduct,
+    ProductCategory,
     ProductMatchingReview,
     Retailer,
     RetailerImportJob,
@@ -43,13 +45,17 @@ from app.models.marketplace import (
 from app.models.social import DirectMessage, UserReport
 from app.models.users import AdminAuditLog, User
 from app.services.marketplace import (
+    CATEGORY_ALIASES,
     INDIAN_RETAILER_PROSPECTS,
+    STALE_OFFER_DAYS,
     build_canonical_key,
     build_offer_affiliate_url,
+    catalogue_categories,
     evaluate_conservative_match,
+    feed_hostname,
     import_retailer_feed_items,
     is_bundle_text,
-    is_offer_stale,
+    unavailable_price,
     make_slug,
     parse_feed_payload,
     safe_http_url,
@@ -125,6 +131,7 @@ class RetailerIntegrationUpsertRequest(BaseModel):
     affiliate_params: dict[str, str] = Field(default_factory=dict)
     sync_interval_minutes: int = Field(default=360, ge=15, le=10080)
     is_enabled: bool = True
+    auto_refresh: bool = False
 
 
 class FeedImportPayloadRequest(BaseModel):
@@ -144,22 +151,42 @@ class MatchingReviewDecisionRequest(BaseModel):
 
 
 class OfferAdminUpdateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     offer_status: str | None = Field(
         default=None, pattern=r"^(pending_review|published|paused|broken|expired)$"
     )
     canonical_product_id: str | None = None
-    price_inr: int | None = Field(default=None, ge=1)
+    price_inr: int | None = Field(default=None, ge=1, le=2_147_483_647)
+    retailer_title: str | None = Field(default=None, min_length=1, max_length=260)
+    retailer_product_url: str | None = Field(default=None, max_length=512)
+    affiliate_url: str | None = Field(default=None, max_length=512)
+    shipping_info: str | None = Field(default=None, max_length=240)
+    verified_now: bool = False
     availability_status: str | None = Field(
         default=None, pattern=r"^(in_stock|low_stock|preorder|out_of_stock|check_retailer)$"
     )
 
 
 class ProductAdminUpdateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     name: str | None = Field(default=None, min_length=2, max_length=220)
+    brand: str | None = Field(default=None, min_length=1, max_length=100)
+    model: str | None = Field(default=None, min_length=1, max_length=140)
+    variant: str | None = Field(default=None, min_length=1, max_length=140)
+    category: str | None = Field(default=None, min_length=1, max_length=48)
+    description: str | None = Field(default=None, max_length=4000)
+    image_url: str | None = Field(default=None, max_length=512)
     is_published: bool | None = None
     sponsored_label: str | None = Field(default=None, max_length=120)
     specs: dict[str, Any] | None = None
     compatible_accessories: list[str] | None = None
+
+
+class CategoryRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    label: str = Field(min_length=1, max_length=80)
+    note: str = Field(default="", max_length=240)
+    is_enabled: bool = True
 
 
 class CommissionReportCreateRequest(BaseModel):
@@ -220,6 +247,8 @@ def _serialize_retailer(r: Retailer) -> dict[str, Any]:
                 "affiliate_params": integration.affiliate_params_json,
                 "sync_interval_minutes": integration.sync_interval_minutes,
                 "is_enabled": integration.is_enabled,
+                "auto_refresh": integration.auto_refresh,
+                "last_attempt_at": integration.last_attempt_at,
                 "last_synced_at": (
                     integration.last_synced_at.isoformat() if integration.last_synced_at else None
                 ),
@@ -264,7 +293,7 @@ async def admin_create_retailer(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles("owner", "admin")),
 ):
-    slug = make_slug(payload.slug or payload.name)
+    slug = make_slug(payload.slug or payload.name)[:120]
     exists = (
         await db.execute(select(Retailer.id).where(Retailer.slug == slug))
     ).scalar_one_or_none()
@@ -327,7 +356,7 @@ async def admin_update_retailer(
     if r is None:
         raise HTTPException(status_code=404, detail="Retailer not found.")
 
-    changes = payload.model_dump(exclude_unset=True)
+    changes = payload.model_dump(exclude_unset=True, exclude_none=True)
     for k, v in changes.items():
         if k in ("website_url", "logo_url") and v is not None:
             v = safe_http_url(v)
@@ -353,7 +382,7 @@ async def admin_upsert_retailer_integration(
     payload: RetailerIntegrationUpsertRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles("owner", "admin")),
+    current_user: User = Depends(require_roles("owner")),
 ):
     r = (
         await db.execute(
@@ -366,10 +395,33 @@ async def admin_upsert_retailer_integration(
         raise HTTPException(status_code=404, detail="Retailer not found.")
 
     integ = r.integrations[0] if r.integrations else None
+    if payload.auto_refresh and (not payload.is_enabled or payload.adapter_type == "manual" or not payload.feed_url):
+        raise HTTPException(status_code=422, detail="Choose a feed format and HTTPS URL for automatic refresh.")
+    if payload.feed_url:
+        try:
+            feed_hostname(payload.feed_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if payload.api_credentials:
+        if set(payload.api_credentials) not in ({"api_key"}, {"bearer_token"}) or any(
+            not value or not value.isascii() or not value.isprintable() or len(value) > 2048
+            for value in payload.api_credentials.values()
+        ):
+            raise HTTPException(status_code=422, detail="Provide one valid API key or bearer token.")
+    if integ and integ.feed_url != payload.feed_url and integ.encrypted_credentials and not (
+        payload.clear_credentials or payload.api_credentials
+    ):
+        raise HTTPException(status_code=409, detail="Replace or clear the saved credential before changing the URL.")
     if integ is None:
         integ = RetailerIntegration(retailer_id=r.id)
         db.add(integ)
 
+    if integ.feed_url != payload.feed_url:
+        integ.last_synced_at = None
+        integ.last_sync_status = "never"
+        integ.last_sync_error = ""
+    integ.auto_refresh = payload.auto_refresh
+    integ.last_attempt_at = None
     integ.adapter_type = payload.adapter_type
     integ.feed_url = safe_http_url(payload.feed_url)
     integ.field_mapping_json = payload.field_mapping
@@ -541,15 +593,20 @@ async def admin_execute_retailer_import(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Feed parsing failed: {exc}") from exc
 
-    job = await import_retailer_feed_items(
-        db,
-        retailer=r,
-        integration=integ,
-        items=items,
-        adapter_type=payload.adapter_type,
-        auto_publish=payload.auto_publish,
-        is_test_data=payload.is_test_data or r.is_test_data,
-    )
+    try:
+        job = await import_retailer_feed_items(
+            db,
+            retailer=r,
+            integration=integ,
+            items=items,
+            adapter_type=payload.adapter_type,
+            auto_publish=payload.auto_publish,
+            is_test_data=payload.is_test_data or r.is_test_data,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (DataError, IntegrityError) as exc:
+        raise HTTPException(status_code=409, detail="Check product identifiers, lengths and duplicate variants.") from exc
     _audit(
         db,
         actor=current_user,
@@ -710,6 +767,9 @@ async def admin_decide_matching_review(
         target_id = payload.target_canonical_product_id or rev.suggested_canonical_product_id
         if not target_id:
             raise HTTPException(status_code=400, detail="Target canonical product ID is required.")
+        target = await db.get(CanonicalProduct, target_id)
+        if target is None or target.is_test_data != offer.is_test_data:
+            raise HTTPException(status_code=409, detail="Select a product in the same test or live catalogue.")
         offer.canonical_product_id = target_id
         offer.offer_status = "published" if payload.publish_offer else "pending_review"
     elif payload.decision == "created_new":
@@ -717,6 +777,8 @@ async def admin_decide_matching_review(
         ckey = build_canonical_key(
             offer.brand_raw, offer.model_code or offer.retailer_title, offer.variant_raw or "Standard", bundle
         )
+        if offer.is_test_data:
+            ckey = f"test::{ckey}"
         # Ensure canonical_key uniqueness if an identical key already exists
         dup_key = (
             await db.execute(select(CanonicalProduct.id).where(CanonicalProduct.canonical_key == ckey))
@@ -732,8 +794,8 @@ async def admin_decide_matching_review(
         new_cp = CanonicalProduct(
             slug=slug,
             brand=offer.brand_raw or "Unbranded",
-            name=offer.retailer_title,
-            model=offer.model_code or offer.retailer_title,
+            name=offer.retailer_title[:220],
+            model=offer.model_code or offer.retailer_title[:140],
             variant=offer.variant_raw or "Standard",
             category=offer.category_raw or "accessory",
             canonical_key=ckey,
@@ -774,6 +836,8 @@ async def admin_decide_matching_review(
 async def admin_list_offers(
     status_filter: str | None = Query(default=None, alias="status"),
     stale_only: bool = Query(default=False),
+    product_id: str | None = Query(default=None),
+    offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
     _current_user: User = Depends(require_roles("owner", "admin")),
 ):
@@ -783,13 +847,20 @@ async def admin_list_offers(
     )
     if status_filter:
         query = query.where(RetailerOffer.offer_status == status_filter)
+    if product_id:
+        query = query.where(RetailerOffer.canonical_product_id == product_id)
+    if stale_only:
+        query = query.where(or_(
+            RetailerOffer.feed_unavailable.is_(True),
+            RetailerOffer.last_synced_at < datetime.now(timezone.utc) - timedelta(days=STALE_OFFER_DAYS),
+        ))
     rows = (
-        await db.execute(query.order_by(RetailerOffer.last_synced_at.desc()).limit(200))
+        await db.execute(query.order_by(RetailerOffer.last_synced_at.desc(), RetailerOffer.id).offset(offset).limit(200))
     ).scalars().unique().all()
 
     out = []
     for o in rows:
-        stale = is_offer_stale(o.last_synced_at)
+        stale = unavailable_price(o)
         if stale_only and not stale:
             continue
         out.append(
@@ -802,6 +873,10 @@ async def admin_list_offers(
                 "canonical_product_name": o.canonical_product.name if o.canonical_product else None,
                 "canonical_product_slug": o.canonical_product.slug if o.canonical_product else None,
                 "retailer_title": o.retailer_title,
+                "retailer_product_url": o.retailer_product_url,
+                "affiliate_url": o.affiliate_url,
+                "shipping_info": o.shipping_info,
+                "source_type": o.source_type,
                 "price_inr": o.price_inr,
                 "availability_status": o.availability_status,
                 "offer_status": o.offer_status,
@@ -828,7 +903,32 @@ async def admin_update_offer(
     if offer is None:
         raise HTTPException(status_code=404, detail="Offer not found.")
 
-    changes = payload.model_dump(exclude_unset=True)
+    changes = payload.model_dump(exclude_unset=True, exclude_none=True, exclude={"verified_now"})
+    if not payload.verified_now and any(
+        field in changes and changes[field] != getattr(offer, field)
+        for field in ("price_inr", "availability_status")
+    ):
+        raise HTTPException(status_code=422, detail="Verify the current retailer price and stock before changing them.")
+    if "canonical_product_id" in changes or payload.offer_status == "published":
+        target_id = changes.get("canonical_product_id", offer.canonical_product_id)
+        target = await db.get(CanonicalProduct, target_id) if target_id else None
+        if target is None or target.is_test_data != offer.is_test_data:
+            raise HTTPException(status_code=409, detail="Match the offer to a product in the same catalogue first.")
+    if "retailer_product_url" in changes and not safe_http_url(payload.retailer_product_url):
+        raise HTTPException(status_code=422, detail="Use a valid retailer product URL.")
+    if payload.affiliate_url:
+        retailer = await db.get(Retailer, offer.retailer_id)
+        if not safe_http_url(payload.affiliate_url) or not retailer or retailer.affiliate_status != "approved":
+            raise HTTPException(status_code=422, detail="A valid URL and an approved affiliate programme are required.")
+    if "affiliate_url" in changes:
+        offer.is_affiliate_approved = bool(payload.affiliate_url)
+    elif "retailer_product_url" in changes and offer.retailer_product_url != payload.retailer_product_url:
+        offer.affiliate_url = ""
+        offer.is_affiliate_approved = False
+    if payload.verified_now:
+        offer.last_synced_at = datetime.now(timezone.utc)
+        offer.feed_unavailable = False
+        offer.source_type = "manual_approved"
     for k, v in changes.items():
         setattr(offer, k, v)
     _audit(
@@ -838,14 +938,47 @@ async def admin_update_offer(
         resource_type="retailer_offer",
         resource_id=offer.id,
         request=request,
-        metadata={"changes": changes},
+        metadata={"fields": list(changes), "verified_now": payload.verified_now},
     )
     await db.commit()
     return {"id": offer.id, "offer_status": offer.offer_status, "price_inr": offer.price_inr}
 
 
+@router.get("/pit-stop/categories")
+async def admin_categories(
+    db: AsyncSession = Depends(get_db),
+    _actor: User = Depends(require_roles("owner", "admin")),
+):
+    return list((await catalogue_categories(db)).values())
+
+
+@router.put("/pit-stop/categories/{key}")
+async def save_category(
+    key: str,
+    payload: CategoryRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    actor: User = Depends(require_roles("owner")),
+):
+    if not key or key == "all" or key in CATEGORY_ALIASES or len(key) > 48 or key != make_slug(key).replace("-", "_"):
+        raise HTTPException(status_code=422, detail="Choose a unique category key in lower case with underscores.")
+    row = await db.get(ProductCategory, key)
+    if not row:
+        row = ProductCategory(key=key)
+        db.add(row)
+    row.label = payload.label
+    row.note = payload.note
+    row.is_enabled = payload.is_enabled
+    _audit(db, actor=actor, action="admin.pit_stop.category.save", resource_type="product_category",
+           resource_id=None, request=request, metadata={"key": key, "is_enabled": payload.is_enabled})
+    await db.commit()
+    return {"key": key, **payload.model_dump()}
+
+
 @router.get("/pit-stop/products")
 async def admin_list_canonical_products(
+    offset: int = Query(default=0, ge=0),
+    q: str = Query(default="", max_length=120),
     db: AsyncSession = Depends(get_db),
     _current_user: User = Depends(require_roles("owner", "admin")),
 ):
@@ -853,7 +986,11 @@ async def admin_list_canonical_products(
         await db.execute(
             select(CanonicalProduct)
             .options(selectinload(CanonicalProduct.offers))
-            .order_by(CanonicalProduct.created_at.desc())
+            .where(or_(CanonicalProduct.name.icontains(q, autoescape=True),
+                       CanonicalProduct.model.icontains(q, autoescape=True),
+                       CanonicalProduct.brand.icontains(q, autoescape=True)))
+            .order_by(CanonicalProduct.created_at.desc(), CanonicalProduct.id)
+            .offset(offset)
             .limit(200)
         )
     ).scalars().unique().all()
@@ -866,6 +1003,8 @@ async def admin_list_canonical_products(
             "model": cp.model,
             "variant": cp.variant,
             "category": cp.category,
+            "description": cp.description,
+            "image_url": cp.image_url,
             "is_published": cp.is_published,
             "is_test_data": cp.is_test_data,
             "sponsored_label": cp.sponsored_label,
@@ -890,13 +1029,25 @@ async def admin_update_canonical_product(
     if cp is None:
         raise HTTPException(status_code=404, detail="Canonical product not found.")
 
-    changes = payload.model_dump(exclude_unset=True)
+    changes = payload.model_dump(exclude_unset=True, exclude_none=True)
+    if payload.image_url and not safe_http_url(payload.image_url):
+        raise HTTPException(status_code=422, detail="Use a valid product image URL.")
+    if payload.category and payload.category != cp.category and payload.category not in await catalogue_categories(db):
+        raise HTTPException(status_code=422, detail="Create the product category before assigning it.")
     if "specs" in changes:
         cp.specs_json = changes.pop("specs") or {}
     if "compatible_accessories" in changes:
         cp.compatible_accessories_json = changes.pop("compatible_accessories") or []
     for k, v in changes.items():
         setattr(cp, k, v)
+
+    if {"brand", "model", "variant", "name"} & changes.keys():
+        key = build_canonical_key(cp.brand, cp.model, cp.variant, is_bundle_text(cp.name, cp.variant))
+        cp.canonical_key = f"test::{key}" if cp.is_test_data else key
+        if await db.scalar(select(CanonicalProduct.id).where(
+            CanonicalProduct.canonical_key == cp.canonical_key, CanonicalProduct.id != cp.id,
+        )):
+            raise HTTPException(status_code=409, detail="That model and variant already exist in this catalogue.")
 
     _audit(
         db,
@@ -1328,7 +1479,10 @@ async def admin_suspend_user(
     if target.role == "owner":
         raise HTTPException(status_code=400, detail="Cannot suspend an owner account.")
 
+    if target.role != "driver":
+        raise HTTPException(status_code=403, detail="Manage staff from the owner staff panel.")
     target.is_active = False
+    target.session_version += 1
     drv = (
         await db.execute(select(DriverProfile).where(DriverProfile.user_id == target.id))
     ).scalar_one_or_none()
@@ -1365,6 +1519,8 @@ async def admin_reactivate_user(
     target = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if target is None:
         raise HTTPException(status_code=404, detail="User not found.")
+    if target.role != "driver":
+        raise HTTPException(status_code=403, detail="Manage staff from the owner staff panel.")
     target.is_active = True
     _audit(
         db,

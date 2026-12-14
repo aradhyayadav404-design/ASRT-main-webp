@@ -161,7 +161,7 @@ export function DirectoryListClient({ config }: { config: DirectoryListConfig })
   );
 }
 
-interface DirectoryDetailData {
+export interface DirectoryDetailData {
   id: string;
   slug: string;
   name: string;
@@ -219,12 +219,16 @@ export function DirectoryDetailClient({
     );
   }
 
+  return <DirectoryView item={item} kind={kind} />;
+}
+
+export function DirectoryView({ item, kind }: { item: DirectoryDetailData; kind: string }) {
   const links = [
     { label: "Official Website", url: item.website_url },
     { label: "Instagram", url: item.instagram_url },
     { label: "YouTube", url: item.youtube_url },
     { label: "Discord", url: item.discord_url },
-  ].filter((l) => Boolean(l.url));
+  ].filter((l) => l.url && /^https?:\/\//i.test(l.url));
 
   return (
     <div className="min-h-screen bg-asrt-bg py-12 lg:py-16">

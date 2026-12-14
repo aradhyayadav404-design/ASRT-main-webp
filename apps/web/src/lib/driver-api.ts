@@ -4,6 +4,8 @@ import type { DriverCard, DriverSimulator, RacingEventCard } from "@/types/platf
 export interface AuthSessionResponse {
   authenticated: boolean;
   access_state?: "guest" | "steam_only" | "verified_member";
+  can_preview_directory?: boolean;
+  membership_expires_at?: string | null;
   discord_verification_stale?: boolean;
   discord_invite_url?: string;
   pit_shop_public_enabled?: boolean;
@@ -11,6 +13,7 @@ export interface AuthSessionResponse {
     id: string;
     display_name: string;
     role: string;
+    permissions?: string[];
     last_login_at: string | null;
   } | null;
   driver: {
@@ -69,6 +72,8 @@ export interface DriverProfileSelf {
   show_stats_publicly: boolean;
   profile_display_consent: boolean;
   stats_display_consent: boolean;
+  share_steam_with_members: boolean;
+  share_discord_with_members: boolean;
   consent_recorded_at: string | null;
   approval_status: string;
   approval_notes: string;
@@ -186,6 +191,7 @@ export interface SimulatorDirectoriesPayload {
 }
 
 export interface PublicDriverProfilePayload {
+  access_expires_at?: string | null;
   driver: {
     id: string;
     slug: string;
@@ -210,6 +216,7 @@ export interface PublicDriverProfilePayload {
     achievements: AchievementEntry[];
     asrt_member_since: string;
     asrt_participation: {
+      hidden: boolean;
       registered_events_count: number;
       verified_results_count: number;
       recent_results: {
@@ -229,6 +236,7 @@ export interface PublicDriverProfilePayload {
       verification_source: string | null;
       ownership_detected: boolean;
       eligible_for_directory: boolean;
+      current_playing: boolean | null;
       lifetime_minutes: number | null;
       recent_2w_minutes: number | null;
       last_played_at: string | null;
@@ -240,7 +248,7 @@ export interface PublicDriverProfilePayload {
   };
   relationship: {
     viewer_authenticated: boolean;
-    status: "anonymous" | "self" | "friends" | "pending_outgoing" | "pending_incoming" | "blocked" | "none";
+    status: "anonymous" | "self" | "friends" | "pending_outgoing" | "pending_incoming" | "blocked" | "none" | "unavailable";
     friendship_id: string | null;
     can_message: boolean;
   };
@@ -304,6 +312,7 @@ export interface ConversationItem {
 }
 
 export interface DirectMessageItem {
+  read?: boolean;
   id: string;
   conversation_id: string;
   sender_driver_id: string;
@@ -344,7 +353,7 @@ export interface DriverDashboardPayload {
       discord_user_id?: string | null;
       discord_username: string | null;
       discord_server_member_verified: boolean;
-      membership_status: "not_connected" | "verification_required" | "verified" | "expired";
+      membership_status: "not_connected" | "verification_required" | "verified" | "expired" | "revoked" | "unavailable" | "not_in_server";
       linked_at: string | null;
       verified_at: string | null;
       verification_expires_at: string | null;
@@ -395,6 +404,7 @@ export function resolveApiMediaUrl(pathOrUrl: string): string {
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${PUBLIC_API_BASE}${path}`, {
     credentials: "include",
+    cache: "no-store",
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
@@ -435,13 +445,15 @@ export const driverApi = {
       method: "POST",
       body: JSON.stringify({ racing_name, steam_id_suffix }),
     }),
-  listPublicDrivers: (q?: string, simulator?: string, verifiedOnly = true) => {
+  listPublicDrivers: (q?: string, simulator?: string, simShepherds = false, offset = 0) => {
     const params = new URLSearchParams();
     if (q) params.set("q", q);
     if (simulator && simulator !== "all") {
       params.set("simulator", simulator);
-      params.set("verified_only", verifiedOnly ? "true" : "false");
     }
+    if (simShepherds) params.set("sim_shepherds", "true");
+    params.set("offset", String(offset));
+    params.set("limit", "25");
     const qs = params.toString() ? `?${params.toString()}` : "";
     return apiRequest<DriverCard[]>(`/public/drivers${qs}`);
   },
@@ -614,12 +626,13 @@ export const socialApi = {
       `/social/conversations/with/${targetDriverId}`,
       { method: "POST" }
     ),
-  listMessages: (conversationId: string, markRead = true) =>
+  listMessages: (conversationId: string, markRead = true, beforeId?: string) =>
     apiRequest<{
       conversation_id: string;
       other_driver_id: string;
       messages: DirectMessageItem[];
-    }>(`/social/conversations/${conversationId}/messages?mark_read=${markRead ? "true" : "false"}`),
+      has_older: boolean;
+    }>(`/social/conversations/${encodeURIComponent(conversationId)}/messages?mark_read=${markRead ? "true" : "false"}${beforeId ? `&before_id=${encodeURIComponent(beforeId)}` : ""}`),
   sendMessage: (conversationId: string, body: string) =>
     apiRequest<DirectMessageItem>(`/social/conversations/${conversationId}/messages`, {
       method: "POST",

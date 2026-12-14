@@ -136,14 +136,7 @@ export function NewsHubClient() {
 }
 
 export function NewsArticleDetailClient({ slug }: { slug: string }) {
-  const [article, setArticle] = useState<{
-    title: string;
-    excerpt: string;
-    body_markdown: string;
-    category: string;
-    cover_image_url: string;
-    published_at: string | null;
-  } | null>(null);
+  const [article, setArticle] = useState<Article | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -172,6 +165,19 @@ export function NewsArticleDetailClient({ slug }: { slug: string }) {
     );
   }
 
+  return <ArticleView article={article} />;
+}
+
+export interface Article {
+  title: string;
+  excerpt: string;
+  body_markdown: string;
+  category: string;
+  cover_image_url: string;
+  published_at: string | null;
+}
+
+export function ArticleView({ article }: { article: Article }) {
   return (
     <article className="min-h-screen bg-asrt-bg py-12 lg:py-16">
       <div className="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
